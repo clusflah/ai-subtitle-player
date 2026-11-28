@@ -788,6 +788,147 @@ class VoxMusicCoreTest {
     }
 
     @Test
+    fun sourceStatusDotUsesGreenForSpotifyRemoteAndBlueForWebLogin() {
+        val remoteReady = com.voxmusic.app.music.SpotifyAppRemoteBridge.Status(
+            clientId = "1234567890abcdef",
+            remoteEnabled = true,
+            spotifyAppInstalled = true,
+        )
+        val remoteFallbackToWeb = remoteReady.copy(
+            activeForCurrentTrack = false,
+            lastFallbackReason = "未连接官方客户端",
+        )
+        val webOnly = com.voxmusic.app.music.SpotifyAppRemoteBridge.Status()
+
+        // 未登录不显示状态点
+        assertNull(
+            com.voxmusic.app.ui.resolveSourceStatusDotColor(
+                service = WebMusicService.SPOTIFY,
+                loggedIn = false,
+                spotifyRemoteStatus = remoteReady,
+                isDark = false,
+            ),
+        )
+        // Spotify 官方客户端联动 -> 绿色
+        assertEquals(
+            androidx.compose.ui.graphics.Color(0xFF16A34A),
+            com.voxmusic.app.ui.resolveSourceStatusDotColor(
+                service = WebMusicService.SPOTIFY,
+                loggedIn = true,
+                spotifyRemoteStatus = remoteReady,
+                isDark = false,
+            ),
+        )
+        assertEquals(
+            androidx.compose.ui.graphics.Color(0xFF22C55E),
+            com.voxmusic.app.ui.resolveSourceStatusDotColor(
+                service = WebMusicService.SPOTIFY,
+                loggedIn = true,
+                spotifyRemoteStatus = remoteReady,
+                isDark = true,
+            ),
+        )
+        // Spotify 网页登录或联动回退网页 -> 蓝色
+        assertEquals(
+            androidx.compose.ui.graphics.Color(0xFF2563EB),
+            com.voxmusic.app.ui.resolveSourceStatusDotColor(
+                service = WebMusicService.SPOTIFY,
+                loggedIn = true,
+                spotifyRemoteStatus = webOnly,
+                isDark = false,
+            ),
+        )
+        assertEquals(
+            androidx.compose.ui.graphics.Color(0xFF38BDF8),
+            com.voxmusic.app.ui.resolveSourceStatusDotColor(
+                service = WebMusicService.SPOTIFY,
+                loggedIn = true,
+                spotifyRemoteStatus = remoteFallbackToWeb,
+                isDark = true,
+            ),
+        )
+        // Apple Music / YouTube Music 网页登录 -> 蓝色
+        assertEquals(
+            androidx.compose.ui.graphics.Color(0xFF2563EB),
+            com.voxmusic.app.ui.resolveSourceStatusDotColor(
+                service = WebMusicService.APPLE_MUSIC,
+                loggedIn = true,
+                spotifyRemoteStatus = remoteReady,
+                isDark = false,
+            ),
+        )
+    }
+
+    @Test
+    fun lyricsLookupFallbackStripsRemixSuffixesAndMatchesPrimaryArtist() {
+        assertEquals(
+            "What's On Your Mind",
+            com.voxmusic.app.music.MusicLookup.cleanTitleForFallback("What's On Your Mind (HF Remix 2)"),
+        )
+        assertEquals(
+            "Thee Marloes",
+            com.voxmusic.app.music.MusicLookup.primaryArtistForFallback("Thee Marloes & Hiroshi Fujiwara"),
+        )
+        val tags = com.voxmusic.app.music.TrackTags(
+            title = "What's On Your Mind (HF Remix 2)",
+            artist = "Thee Marloes & Hiroshi Fujiwara",
+            durationMs = 217_000L,
+        )
+        val originalSynced = com.voxmusic.app.music.SongCandidate(
+            source = com.voxmusic.app.music.MusicLookup.LRCLIB,
+            id = "1",
+            title = "What's On Your Mind",
+            artist = "Thee Marloes",
+            album = "Perak",
+            durationMs = 157_000L,
+            synced = true,
+        )
+        val wrongArtistSameTitle = com.voxmusic.app.music.SongCandidate(
+            source = com.voxmusic.app.music.MusicLookup.NETEASE,
+            id = "2",
+            title = "What's On Your Mind",
+            artist = "K Camp / Jacquees",
+            album = "Kiss 5",
+            durationMs = 217_000L,
+            synced = true,
+        )
+        assertTrue(com.voxmusic.app.music.MusicLookup.score(originalSynced, tags) >= 3)
+        assertTrue(com.voxmusic.app.music.MusicLookup.score(wrongArtistSameTitle, tags) < 3)
+
+        // 歌手名被错拆成真实中文歌名（如「假贵族 - The Guilt」拆成 title="The Guilt", artist="假贵族"）时，二级容错可凭借真实歌名 + 时长精准命中
+        val splitTags = com.voxmusic.app.music.TrackTags(
+            title = "The Guilt",
+            artist = "假贵族",
+            durationMs = 220_000L,
+        )
+        val realNetease = com.voxmusic.app.music.SongCandidate(
+            source = com.voxmusic.app.music.MusicLookup.NETEASE,
+            id = "3365242576",
+            title = "假贵族",
+            artist = "门尼",
+            album = "门尼Ⅲ：贵族",
+            durationMs = 220_250L,
+            synced = true,
+        )
+        assertTrue(com.voxmusic.app.music.MusicLookup.fallbackScore(realNetease, splitTags) >= 5)
+
+        // 歌手名识别错误或中英文别名不一致时，精确歌名 + 4 秒内时长吻合可命中，时长差过大的同名异曲被拦截
+        val aliasTags = com.voxmusic.app.music.TrackTags(title = "晴天", artist = "Jay Chou", durationMs = 269_000L)
+        val aliasMatch = com.voxmusic.app.music.SongCandidate(
+            source = com.voxmusic.app.music.MusicLookup.NETEASE,
+            id = "186016",
+            title = "晴天",
+            artist = "周杰伦",
+            album = "叶惠美",
+            durationMs = 269_500L,
+            synced = true,
+        )
+        val wrongDurationSameTitle = aliasMatch.copy(id = "999", artist = "其他歌手", durationMs = 240_000L)
+        assertTrue(com.voxmusic.app.music.MusicLookup.fallbackScore(aliasMatch, aliasTags) >= 5)
+        assertEquals(0, com.voxmusic.app.music.MusicLookup.fallbackScore(wrongDurationSameTitle, aliasTags))
+    }
+
+    @Test
     fun headlessResourceBlockerAndYoutubeDirectCircuitWork() {
         // 广告与字体域名应被后台隐形 WebView 拦截，音视频流域名必须放行
         assertTrue(WebStreamingMusic.shouldBlockHeadlessResource(WebMusicService.YOUTUBE_MUSIC, "https://googleads.g.doubleclick.net/pagead/id"))

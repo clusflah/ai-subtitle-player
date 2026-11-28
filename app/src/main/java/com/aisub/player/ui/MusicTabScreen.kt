@@ -88,6 +88,7 @@ import com.aisub.player.music.MusicFeatures
 import com.aisub.player.music.MusicSourceKind
 import com.aisub.player.music.MusicSourceSpec
 import com.aisub.player.music.MusicSourceStore
+import com.aisub.player.music.SpotifyAppRemoteBridge
 import com.aisub.player.music.TrackTags
 import com.aisub.player.music.WebMusicLoginDialog
 import com.aisub.player.music.WebMusicService
@@ -112,6 +113,12 @@ private fun formatMusicSpeed(s: Float): String =
 private enum class MusicTabDialog {
     SLEEP, SPEED, EQUALIZER, INFO, LOCAL_FILTER,
 }
+
+private data class LibraryJumpRequest(
+    val query: String,
+    val preferAlbum: Boolean,
+    val nonce: Int,
+)
 
 private sealed interface AddMusicServerFlow {
     data class Cloud(val type: ServerType, val existing: Server? = null) : AddMusicServerFlow
@@ -268,6 +275,7 @@ fun MusicTabScreen(
     var addingToPlaylist by remember { mutableStateOf(false) }
     var activeDialog by remember { mutableStateOf<MusicTabDialog?>(null) }
     var addServerFlow by remember { mutableStateOf<AddMusicServerFlow?>(null) }
+    var libraryJump by remember { mutableStateOf<LibraryJumpRequest?>(null) }
 
     val lyricsImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -370,6 +378,7 @@ fun MusicTabScreen(
                     loggedInWebServices = loggedInWebServices,
                     currentPlayingUri = mainState.current?.takeIf { music.tags != null }?.uri,
                     reloadNonce = reloadNonce,
+                    jumpRequest = libraryJump,
                     bottomPadding = if (!isLandscape && music.tags != null) 88.dp else 20.dp,
                     onRequestPermission = onRequestPermission,
                     onOpenSourceSettings = { showSourceSettings = true },
@@ -391,6 +400,14 @@ fun MusicTabScreen(
                     },
                     onShowMessage = showToast,
                 )
+            },
+            onArtistClick = { artist ->
+                libraryJump = LibraryJumpRequest(query = artist, preferAlbum = false, nonce = (libraryJump?.nonce ?: 0) + 1)
+                jumpToPage(1)
+            },
+            onAlbumClick = { album ->
+                libraryJump = LibraryJumpRequest(query = album, preferAlbum = true, nonce = (libraryJump?.nonce ?: 0) + 1)
+                jumpToPage(1)
             },
             onAction = { action ->
                 when (action) {
@@ -664,6 +681,28 @@ fun MusicTabScreen(
     }
 }
 
+/** 音源状态点语义色：联动模式用绿色，网页登录模式用蓝色 */
+internal fun resolveSourceStatusDotColor(
+    service: WebMusicService?,
+    loggedIn: Boolean,
+    spotifyRemoteStatus: SpotifyAppRemoteBridge.Status,
+    isDark: Boolean,
+    fallbackAccent: Color = Color(0xFFA8C5FF),
+): Color? {
+    if (!loggedIn) return null
+    val linkedGreen = if (isDark) Color(0xFF22C55E) else Color(0xFF16A34A)
+    val webBlue = if (isDark) Color(0xFF38BDF8) else Color(0xFF2563EB)
+    return when (service) {
+        WebMusicService.SPOTIFY -> {
+            val usingRemote = spotifyRemoteStatus.canAttemptRemotePlayback &&
+                (spotifyRemoteStatus.activeForCurrentTrack || spotifyRemoteStatus.lastFallbackReason == null)
+            if (usingRemote) linkedGreen else webBlue
+        }
+        null -> fallbackAccent
+        else -> webBlue
+    }
+}
+
 @Composable
 private fun MusicSourcePill(
     spec: MusicSourceSpec,
@@ -673,7 +712,15 @@ private fun MusicSourcePill(
 ) {
     val accent = LocalPlayerAccentColor.current
     val tokens = playerSurfaceTokens(isAppDarkTheme())
+    val spotifyStatus by SpotifyAppRemoteBridge.status.collectAsStateWithLifecycle()
     val webSvc = spec.webService
+    val dotColor = resolveSourceStatusDotColor(
+        service = webSvc,
+        loggedIn = loggedIn,
+        spotifyRemoteStatus = spotifyStatus,
+        isDark = tokens.isDark,
+        fallbackAccent = accent,
+    )
     val pillShape = RoundedCornerShape(50)
     Row(
         modifier = Modifier
@@ -699,12 +746,12 @@ private fun MusicSourcePill(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.widthIn(max = 108.dp),
         )
-        if (loggedIn) {
+        if (dotColor != null) {
             Box(
                 Modifier
                     .size(5.dp)
                     .clip(CircleShape)
-                    .background(accent),
+                    .background(dotColor),
             )
         }
     }
@@ -723,6 +770,7 @@ private fun MusicLibraryBrowser(
     loggedInWebServices: Set<WebMusicService>,
     currentPlayingUri: String?,
     reloadNonce: Int,
+    jumpRequest: LibraryJumpRequest? = null,
     bottomPadding: Dp = 20.dp,
     onRequestPermission: () -> Unit,
     onOpenSourceSettings: () -> Unit,
@@ -738,6 +786,13 @@ private fun MusicLibraryBrowser(
     val tokens = playerSurfaceTokens(isAppDarkTheme())
     var searchQuery by rememberSaveable(spec.kind, spec.serverId, spec.sectionKey) { mutableStateOf("") }
     var refreshTick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(jumpRequest?.nonce) {
+        val req = jumpRequest ?: return@LaunchedEffect
+        val q = req.query.trim()
+        if (q.isNotEmpty()) {
+            searchQuery = q
+        }
+    }
 
     Column(
         Modifier
@@ -820,6 +875,7 @@ private fun MusicLibraryBrowser(
                 service = webSvc,
                 isLoggedIn = webSvc in loggedInWebServices,
                 query = searchQuery.trim(),
+                jumpRequest = jumpRequest,
                 currentPlayingUri = currentPlayingUri,
                 refreshKey = reloadNonce + refreshTick,
                 bottomPadding = bottomPadding,
@@ -1439,6 +1495,7 @@ private fun WebStreamingMusicLibraryContent(
     service: WebMusicService,
     isLoggedIn: Boolean,
     query: String,
+    jumpRequest: LibraryJumpRequest? = null,
     currentPlayingUri: String?,
     refreshKey: Int,
     bottomPadding: Dp = 20.dp,
@@ -1490,6 +1547,13 @@ private fun WebStreamingMusicLibraryContent(
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var items by remember { mutableStateOf<List<ServerItem>>(emptyList()) }
+    var pendingAutoOpenAlbumNonce by remember(service.name) { mutableIntStateOf(-1) }
+    LaunchedEffect(jumpRequest?.nonce) {
+        val req = jumpRequest ?: return@LaunchedEffect
+        if (req.preferAlbum) {
+            pendingAutoOpenAlbumNonce = req.nonce
+        }
+    }
 
     LaunchedEffect(service, isLoggedIn, subTab, topContainer?.ratingKey, query, refreshKey) {
         loading = true
@@ -1505,6 +1569,20 @@ private fun WebStreamingMusicLibraryContent(
             }
         }.onSuccess { list ->
             items = list
+            val req = jumpRequest
+            if (req != null && req.preferAlbum && pendingAutoOpenAlbumNonce == req.nonce && topContainer == null && query.equals(req.query.trim(), ignoreCase = true)) {
+                pendingAutoOpenAlbumNonce = -1
+                val targetAlbum = req.query.trim()
+                val matchedAlbum = list.firstOrNull {
+                    it.type.equals("album", ignoreCase = true) && it.title.equals(targetAlbum, ignoreCase = true)
+                } ?: list.firstOrNull {
+                    it.type.equals("album", ignoreCase = true) &&
+                        (it.title.contains(targetAlbum, ignoreCase = true) || targetAlbum.contains(it.title, ignoreCase = true))
+                }
+                if (matchedAlbum != null) {
+                    containerStack.add(matchedAlbum)
+                }
+            }
             if (query.isEmpty() && topContainer == null && subTab == 0) {
                 onTracksLoaded(list.mapNotNull { it.toMusicMediaEntry() })
             }

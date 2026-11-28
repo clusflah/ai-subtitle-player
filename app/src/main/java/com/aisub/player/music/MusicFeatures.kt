@@ -80,12 +80,25 @@ class MusicFeatures(
             _state.value = MusicState()
             return
         }
-        val preloadCoverUrl = com.aisub.player.remote.cloud.ServerProgress.find(e.uri)?.coverUrl
+        val initialServer = com.aisub.player.remote.cloud.ServerProgress.find(e.uri)
+        val preloadCoverUrl = initialServer?.coverUrl
         val instantCover = preloadCoverUrl
             ?.takeIf { it.isNotBlank() }
             ?.let { com.aisub.player.ui.ImageLoader.cachedAnyBitmap(it) }
+        val isStreamInit = WebStreamingMusic.isStreamingUri(e.uri)
+        val initialTags = resolveEntryTags(
+            entryTitle = e.title,
+            fallbackDurationMs = e.durationMs,
+            isWebStream = isStreamInit,
+            hasEmbeddedMetadata = false,
+            fileTags = if (isStreamInit) TrackTags(title = e.displayTitle, durationMs = e.durationMs) else TrackTags.fromMetadata(e.title, 0, emptyList()),
+            serverTitle = initialServer?.title,
+            serverArtist = initialServer?.artist,
+            serverAlbum = initialServer?.album,
+            serverDurationMs = initialServer?.durationMs ?: 0L,
+        )
         _state.value = MusicState(
-            tags = TrackTags.fromMetadata(e.title, 0, emptyList()),
+            tags = initialTags,
             cover = instantCover,
             coverSource = if (instantCover != null) "音乐库" else null,
         )
@@ -94,20 +107,30 @@ class MusicFeatures(
             // 等播放器读出音轨的元数据；VLC 内核、Web 流媒体或读得慢时改用已登记元数据或系统接口
             val isWebStream = WebStreamingMusic.isStreamingUri(e.uri)
             val metadata = if (isWebStream) null else withTimeoutOrNull(2500) { ready.await() }
-            val duration = player().duration.takeIf { it > 0 } ?: 0L
+            val duration = player().duration.takeIf { it > 0 } ?: e.durationMs
+            val hasEmbedded = !metadata.isNullOrEmpty()
             val fileTags = withContext(Dispatchers.IO) {
-                if (!metadata.isNullOrEmpty()) TrackTags.fromMetadata(e.title, duration, metadata)
-                else (if (!isWebStream && FileOps.isLocal(e)) TrackTags.fromRetriever(app, Uri.parse(e.uri), e.title) else null)
-                    ?: TrackTags.fromMetadata(e.title, duration, emptyList())
+                when {
+                    hasEmbedded -> TrackTags.fromMetadata(e.title, duration, metadata!!)
+                    isWebStream -> TrackTags(title = e.displayTitle, durationMs = duration)
+                    FileOps.isLocal(e) -> TrackTags.fromRetriever(app, Uri.parse(e.uri), e.title)
+                        ?: TrackTags.fromMetadata(e.title, duration, emptyList())
+                    else -> TrackTags.fromMetadata(e.title, duration, emptyList())
+                }
             }
-            // Plex、Emby、Navidrome / Subsonic 及 Apple Music / Spotify 的歌：使用整理好的元数据
+            // Plex、Emby、Navidrome / Subsonic 及 Apple Music / Spotify 等流媒体：优先使用结构化元数据，
+            // 避免把含「 - 」的歌名（如「假貴族 - The Guilt」）误拆成「歌手 - 歌名」
             val server = com.aisub.player.remote.cloud.ServerProgress.find(e.uri)
-            val fallbackTitle = e.title.substringBeforeLast('.')
-            val tags = if (server == null) fileTags else fileTags.copy(
-                title = if (fileTags.title == fallbackTitle && !server.title.isNullOrBlank()) server.title else fileTags.title,
-                artist = fileTags.artist ?: server.artist,
-                album = fileTags.album ?: server.album,
-                durationMs = if (fileTags.durationMs > 0) fileTags.durationMs else server.durationMs,
+            val tags = resolveEntryTags(
+                entryTitle = e.title,
+                fallbackDurationMs = duration,
+                isWebStream = isWebStream,
+                hasEmbeddedMetadata = hasEmbedded,
+                fileTags = fileTags,
+                serverTitle = server?.title,
+                serverArtist = server?.artist,
+                serverAlbum = server?.album,
+                serverDurationMs = server?.durationMs ?: 0L,
             )
             if (entry?.uri != e.uri) return@launch
             rawTags = tags
@@ -151,8 +174,9 @@ class MusicFeatures(
         val updatedTags = if (cur.edited) {
             oldTags.copy(durationMs = if (durationMs > 0L) durationMs else oldTags.durationMs)
         } else {
-            val effectiveTitle = if (isGenericPlaceholderTitle(oldTags.title) && title.isNotBlank()) title else oldTags.title
-            val effectiveArtist = if (oldTags.artist.isNullOrBlank() && artist.isNotBlank()) artist else oldTags.artist
+            val splitFromTitle = looksSplitFromStreamingTitle(oldTags, title)
+            val effectiveTitle = if ((isGenericPlaceholderTitle(oldTags.title) || splitFromTitle) && title.isNotBlank()) title else oldTags.title
+            val effectiveArtist = if ((oldTags.artist.isNullOrBlank() || splitFromTitle) && artist.isNotBlank()) artist else oldTags.artist
             val effectiveAlbum = if (oldTags.album.isNullOrBlank() && album.isNotBlank()) album else oldTags.album
             oldTags.copy(
                 title = effectiveTitle,
@@ -470,6 +494,50 @@ class MusicFeatures(
     private fun coverFile(e: MediaEntry) = File(coverDir, key(e) + ".img")
 
     companion object {
+        /**
+         * 合成曲目展示与搜词用的 [TrackTags]：
+         * 流媒体与结构化音乐库（无内嵌 ID3 时）优先采信服务端给出的歌名/歌手/专辑，
+         * 防止歌名里自带「 - 」（例如「假貴族 - The Guilt」）被文件名规则错拆成歌手和副标题。
+         */
+        internal fun resolveEntryTags(
+            entryTitle: String,
+            fallbackDurationMs: Long,
+            isWebStream: Boolean,
+            hasEmbeddedMetadata: Boolean,
+            fileTags: TrackTags,
+            serverTitle: String?,
+            serverArtist: String?,
+            serverAlbum: String?,
+            serverDurationMs: Long,
+        ): TrackTags {
+            val cleanTitle = serverTitle?.trim()?.takeIf { it.isNotEmpty() }
+            val cleanArtist = serverArtist?.trim()?.takeIf { it.isNotEmpty() }
+            val cleanAlbum = serverAlbum?.trim()?.takeIf { it.isNotEmpty() }
+            val dur = when {
+                fileTags.durationMs > 0L -> fileTags.durationMs
+                fallbackDurationMs > 0L -> fallbackDurationMs
+                serverDurationMs > 0L -> serverDurationMs
+                else -> 0L
+            }
+            if (isWebStream || (!hasEmbeddedMetadata && (cleanTitle != null || cleanArtist != null || cleanAlbum != null))) {
+                val baseTitle = entryTitle.substringBeforeLast('.').ifBlank { entryTitle }
+                return fileTags.copy(
+                    title = cleanTitle ?: if (isWebStream) baseTitle else fileTags.title,
+                    artist = cleanArtist ?: if (isWebStream) null else fileTags.artist,
+                    album = cleanAlbum ?: fileTags.album,
+                    durationMs = dur,
+                )
+            }
+            return fileTags.copy(durationMs = dur)
+        }
+
+        internal fun looksSplitFromStreamingTitle(oldTags: TrackTags, incomingTitle: String): Boolean {
+            val a = oldTags.artist?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+            val t = oldTags.title.trim().takeIf { it.isNotEmpty() } ?: return false
+            val inc = incomingTitle.trim()
+            return inc.length > t.length && inc.contains(a, ignoreCase = true) && inc.contains(t, ignoreCase = true)
+        }
+
         private fun thumbFile(context: android.content.Context, key: String) = File(File(context.cacheDir, "song-thumbs"), "$key.jpg")
 
         private fun keyOf(uri: String) = MessageDigest.getInstance("SHA-1").digest(uri.toByteArray()).joinToString("") { "%02x".format(it) }

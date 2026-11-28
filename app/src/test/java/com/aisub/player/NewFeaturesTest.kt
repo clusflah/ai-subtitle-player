@@ -342,4 +342,98 @@ class NewFeaturesTest {
         assertEquals(1f, com.aisub.player.ui.resolveLyricsControlsAlpha(weakened = false, isDark = false), 1e-4f)
         assertTrue(com.aisub.player.ui.resolveLyricsControlsAlpha(weakened = true, isDark = false) in 0.30f..0.45f)
     }
+
+    @Test
+    fun sourceStatusDotUsesGreenForSpotifyRemoteAndBlueForWebLoginParity() {
+        val remoteReady = com.aisub.player.music.SpotifyAppRemoteBridge.Status(
+            clientId = "1234567890abcdef",
+            remoteEnabled = true,
+            spotifyAppInstalled = true,
+        )
+        val webOnly = com.aisub.player.music.SpotifyAppRemoteBridge.Status()
+        assertEquals(
+            androidx.compose.ui.graphics.Color(0xFF16A34A),
+            com.aisub.player.ui.resolveSourceStatusDotColor(
+                service = com.aisub.player.music.WebMusicService.SPOTIFY,
+                loggedIn = true,
+                spotifyRemoteStatus = remoteReady,
+                isDark = false,
+            ),
+        )
+        assertEquals(
+            androidx.compose.ui.graphics.Color(0xFF2563EB),
+            com.aisub.player.ui.resolveSourceStatusDotColor(
+                service = com.aisub.player.music.WebMusicService.SPOTIFY,
+                loggedIn = true,
+                spotifyRemoteStatus = webOnly,
+                isDark = false,
+            ),
+        )
+    }
+
+    @Test
+    fun lyricsLookupFallbackStripsRemixSuffixesAndRejectsWrongArtist() {
+        assertEquals(
+            "What's On Your Mind",
+            com.aisub.player.music.MusicLookup.cleanTitleForFallback("What's On Your Mind (HF Remix 2)"),
+        )
+        assertEquals(
+            "Thee Marloes",
+            com.aisub.player.music.MusicLookup.primaryArtistForFallback("Thee Marloes & Hiroshi Fujiwara"),
+        )
+        val tags = com.aisub.player.music.TrackTags(
+            title = "What's On Your Mind (HF Remix 2)",
+            artist = "Thee Marloes & Hiroshi Fujiwara",
+            durationMs = 217_000L,
+        )
+        val originalSynced = com.aisub.player.music.SongCandidate(
+            source = com.aisub.player.music.MusicLookup.LRCLIB,
+            id = "1",
+            title = "What's On Your Mind",
+            artist = "Thee Marloes",
+            album = "Perak",
+            durationMs = 157_000L,
+            synced = true,
+        )
+        val wrongArtistSameTitle = com.aisub.player.music.SongCandidate(
+            source = com.aisub.player.music.MusicLookup.NETEASE,
+            id = "2",
+            title = "What's On Your Mind",
+            artist = "K Camp / Jacquees",
+            album = "Kiss 5",
+            durationMs = 217_000L,
+            synced = true,
+        )
+        assertTrue(com.aisub.player.music.MusicLookup.score(originalSynced, tags) >= 3)
+        assertTrue(com.aisub.player.music.MusicLookup.score(wrongArtistSameTitle, tags) < 3)
+
+        // 流媒体/结构化音源的歌名自带「 - 」（如「假貴族 - The Guilt」）时绝不能被文件名规则错拆成歌手和副标题
+        val resolved = com.aisub.player.music.MusicFeatures.resolveEntryTags(
+            entryTitle = "假貴族 - The Guilt.mp3",
+            fallbackDurationMs = 220_000L,
+            isWebStream = true,
+            hasEmbeddedMetadata = false,
+            fileTags = com.aisub.player.music.TrackTags(title = "The Guilt", artist = "假貴族", durationMs = 220_000L),
+            serverTitle = "假貴族 - The Guilt",
+            serverArtist = "门尼",
+            serverAlbum = "门尼Ⅲ：贵族",
+            serverDurationMs = 220_250L,
+        )
+        assertEquals("假貴族 - The Guilt", resolved.title)
+        assertEquals("门尼", resolved.artist)
+        assertEquals("门尼Ⅲ：贵族", resolved.album)
+
+        // 即使本地文件确实被拆错成 title="The Guilt", artist="假贵族"，二级容错也能凭真歌名 + 时长精准命中
+        val splitTags = com.aisub.player.music.TrackTags(title = "The Guilt", artist = "假贵族", durationMs = 220_000L)
+        val realNetease = com.aisub.player.music.SongCandidate(
+            source = com.aisub.player.music.MusicLookup.NETEASE,
+            id = "3365242576",
+            title = "假贵族",
+            artist = "门尼",
+            album = "门尼Ⅲ：贵族",
+            durationMs = 220_250L,
+            synced = true,
+        )
+        assertTrue(com.aisub.player.music.MusicLookup.fallbackScore(realNetease, splitTags) >= 5)
+    }
 }

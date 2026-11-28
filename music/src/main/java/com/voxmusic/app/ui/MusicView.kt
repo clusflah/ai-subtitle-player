@@ -38,6 +38,7 @@ import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -255,6 +256,8 @@ fun MusicView(
     onExternalTvPageChange: ((Int) -> Unit)? = null,
     discoverTabContent: (@Composable () -> Unit)? = null,
     libraryTabContent: (@Composable () -> Unit)? = null,
+    onArtistClick: ((String) -> Unit)? = null,
+    onAlbumClick: ((String) -> Unit)? = null,
 ) {
     val activeMusic = music.tags != null
     val tags = music.tags ?: standbyTags ?: return
@@ -604,7 +607,8 @@ fun MusicView(
                     }
                     SongTitleRow(
                         title = tags.title,
-                        subtitle = listOfNotNull(tags.artist, tags.album).joinToString(" - "),
+                        artist = tags.artist,
+                        album = tags.album,
                         liked = liked,
                         cover = displayCover,
                         accent = accentColor,
@@ -612,6 +616,8 @@ fun MusicView(
                         showMiniCover = showLyrics && !onBrowsePage,
                         weakened = controlsWeakened,
                         onMiniCoverClick = returnToVinyl,
+                        onArtistClick = onArtistClick?.takeIf { activeMusic },
+                        onAlbumClick = onAlbumClick?.takeIf { activeMusic },
                         onLike = { wakeControls(); toggleLike() },
                         onMenu = { interactNonce++; showMenu = true },
                     )
@@ -1171,7 +1177,8 @@ private fun MiniAlbumThumb(
 @Composable
 private fun SongTitleRow(
     title: String,
-    subtitle: String,
+    artist: String?,
+    album: String?,
     liked: Boolean,
     cover: android.graphics.Bitmap? = null,
     accent: Color = LocalPlayerAccentColor.current,
@@ -1179,9 +1186,14 @@ private fun SongTitleRow(
     showMiniCover: Boolean = false,
     weakened: Boolean = false,
     onMiniCoverClick: () -> Unit = {},
+    onArtistClick: ((String) -> Unit)? = null,
+    onAlbumClick: ((String) -> Unit)? = null,
     onLike: () -> Unit,
     onMenu: () -> Unit,
 ) {
+    val cleanArtist = artist?.trim()?.takeIf { it.isNotEmpty() }
+    val cleanAlbum = album?.trim()?.takeIf { it.isNotEmpty() }
+    val subtitle = listOfNotNull(cleanArtist, cleanAlbum).joinToString(" - ")
     Row(
         Modifier.fillMaxWidth().heightIn(min = 54.dp).padding(start = 28.dp, end = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1213,10 +1225,58 @@ private fun SongTitleRow(
                 maxLines = 1,
                 modifier = Modifier.basicMarquee(iterations = Int.MAX_VALUE, initialDelayMillis = 1_500, repeatDelayMillis = 2_000),
             )
-            if (subtitle.isNotEmpty()) Text(
-                subtitle, color = tokens.inkSecondary, fontSize = 14.sp, maxLines = 1,
-                modifier = Modifier.padding(top = 3.dp).basicMarquee(iterations = Int.MAX_VALUE, initialDelayMillis = 1_500, repeatDelayMillis = 2_000),
-            )
+            if (cleanArtist != null || cleanAlbum != null) {
+                if (onArtistClick != null || onAlbumClick != null) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(top = 3.dp)
+                            .horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (cleanArtist != null) {
+                            Text(
+                                text = cleanArtist,
+                                color = tokens.inkSecondary,
+                                fontSize = 14.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .let { m -> if (onArtistClick != null) m.clickable { onArtistClick(cleanArtist) } else m }
+                                    .padding(vertical = 1.dp),
+                            )
+                        }
+                        if (cleanArtist != null && cleanAlbum != null) {
+                            Text(
+                                text = " · ",
+                                color = tokens.inkMuted,
+                                fontSize = 14.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                        if (cleanAlbum != null) {
+                            Text(
+                                text = cleanAlbum,
+                                color = tokens.inkSecondary,
+                                fontSize = 14.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .let { m -> if (onAlbumClick != null) m.clickable { onAlbumClick(cleanAlbum) } else m }
+                                    .padding(vertical = 1.dp),
+                            )
+                        }
+                    }
+                } else {
+                    Text(
+                        subtitle, color = tokens.inkSecondary, fontSize = 14.sp, maxLines = 1,
+                        modifier = Modifier.padding(top = 3.dp).basicMarquee(iterations = Int.MAX_VALUE, initialDelayMillis = 1_500, repeatDelayMillis = 2_000),
+                    )
+                }
+            }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onLike, modifier = Modifier.tvFocusRing(CircleShape, color = tokens.focusRing)) {

@@ -72,8 +72,19 @@ class MusicFeatures(
         loadJob?.cancel()
         coverJob?.cancel()
         lyricsJob?.cancel()
-        val initialTags = TrackTags.fromFileName(e.title, e.durationMs)
-        val preloadCoverUrl = TrackMetadataRegistry.find(e.uri)?.coverUrl ?: e.coverUrl
+        val initialMeta = TrackMetadataRegistry.find(e.uri)
+        val isStreamInit = WebStreamingMusic.isStreamingUri(e.uri)
+        val initialTags = when {
+            initialMeta != null -> TrackTags(
+                title = initialMeta.title?.takeIf { it.isNotBlank() } ?: e.displayTitle,
+                artist = initialMeta.artist?.takeIf { it.isNotBlank() },
+                album = initialMeta.album?.takeIf { it.isNotBlank() },
+                durationMs = e.durationMs.takeIf { it > 0L } ?: initialMeta.durationMs,
+            )
+            isStreamInit -> TrackTags(title = e.displayTitle, durationMs = e.durationMs)
+            else -> TrackTags.fromFileName(e.title, e.durationMs)
+        }
+        val preloadCoverUrl = initialMeta?.coverUrl ?: e.coverUrl
         val instantCover = preloadCoverUrl
             ?.takeIf { it.isNotBlank() }
             ?.let { com.voxmusic.app.ui.ImageLoader.cachedAnyBitmap(it) }
@@ -91,7 +102,7 @@ class MusicFeatures(
             } else {
                 TrackTags(
                     title = meta.title?.takeIf { it.isNotBlank() } ?: fallbackTitle,
-                    artist = meta.artist?.takeIf { it.isNotBlank() } ?: initialTags.artist,
+                    artist = meta.artist?.takeIf { it.isNotBlank() } ?: if (isStreamInit) null else initialTags.artist,
                     album = meta.album?.takeIf { it.isNotBlank() },
                     durationMs = if (duration > 0L) duration else meta.durationMs,
                 )
@@ -138,8 +149,14 @@ class MusicFeatures(
         val updatedTags = if (cur.edited) {
             oldTags.copy(durationMs = if (durationMs > 0L) durationMs else oldTags.durationMs)
         } else {
-            val effectiveTitle = if (isGenericPlaceholderTitle(oldTags.title) && title.isNotBlank()) title else oldTags.title
-            val effectiveArtist = if (oldTags.artist.isNullOrBlank() && artist.isNotBlank()) artist else oldTags.artist
+            val a = oldTags.artist?.trim().orEmpty()
+            val t = oldTags.title.trim()
+            val splitFromTitle = a.isNotEmpty() && t.isNotEmpty() &&
+                title.trim().length > t.length &&
+                title.contains(a, ignoreCase = true) &&
+                title.contains(t, ignoreCase = true)
+            val effectiveTitle = if ((isGenericPlaceholderTitle(oldTags.title) || splitFromTitle) && title.isNotBlank()) title else oldTags.title
+            val effectiveArtist = if ((oldTags.artist.isNullOrBlank() || splitFromTitle) && artist.isNotBlank()) artist else oldTags.artist
             val effectiveAlbum = if (oldTags.album.isNullOrBlank() && album.isNotBlank()) album else oldTags.album
             oldTags.copy(
                 title = effectiveTitle,
