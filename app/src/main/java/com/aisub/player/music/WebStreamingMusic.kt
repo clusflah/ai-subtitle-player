@@ -1172,25 +1172,35 @@ object WebStreamingMusic {
     ): Result<Unit> {
         var trackId = initialTrackId
 
-        // 先停止原生直连播放器与本机 Spotify 遥控快照，并通知后台网页引擎进入切歌冻结态，彻底阻断旧曲目出声与旧进度/旧歌名上报
+        // 先停止原生直连播放器、本机 Spotify 遥控快照以及所有后台网页引擎的未完成起播任务，彻底阻断旧曲目出声与旧进度/旧歌名上报
         NativeDirectAudioPlayer.pauseIfActive()
         SpotifyAppRemoteBridge.pauseIfActive()
-        engines[service]?.evalFireAndForget(
-            "window.__voxBridge && window.__voxBridge.beginSwitch($effectiveSeq, ${JSONObject.quote(trackId)}, ${startPositionMs.coerceAtLeast(0L)}, ${JSONObject.quote(title)})",
-        )
+        engines[service]?.pauseOnly()
 
         if (service == WebMusicService.SPOTIFY && trackId.isEmpty() && webUrl.contains("open.spotify.com/track/")) {
             trackId = webUrl.substringAfter("open.spotify.com/track/").substringBefore('?').substringBefore('/').trim()
         }
 
-        // Apple Music 若尚未携带数字单曲 ID，先通过 iTunes 免鉴权搜索快速补齐精确 trackId
+        // Apple Music 若尚未携带数字单曲 ID，先通过 iTunes 免鉴权搜索快速补齐精确 trackId（严格核验歌名/歌手相关性）
         if (service == WebMusicService.APPLE_MUSIC && trackId.isEmpty() && title.isNotBlank()) {
             trackId = withContext(Dispatchers.IO) {
-                val q = listOfNotNull(title, artist.takeIf { it.isNotBlank() }).joinToString(" ")
-                val hits = runCatching { MusicDiscoverRepository.fetchItunesSearch(q, 5) }.getOrDefault(emptyList())
-                val wantT = MusicDiscoverRepository.normMusicText(title)
-                val matched = hits.firstOrNull { MusicDiscoverRepository.normMusicText(it.title) == wantT } ?: hits.firstOrNull()
-                matched?.let(::extractAppleSongId).orEmpty()
+                val queries = TrackMatchVerifier.buildSearchQueries(title, artist)
+                var matchedId = ""
+                for (q in queries) {
+                    val hits = runCatching { MusicDiscoverRepository.fetchItunesSearch(q, 8) }.getOrDefault(emptyList())
+                    val matched = TrackMatchVerifier.selectBestDiscoverTrack(
+                        candidates = hits,
+                        wantTitle = title,
+                        wantArtist = artist,
+                        wantDurationMs = meta?.durationMs ?: 0L,
+                    )
+                    val id = matched?.let(::extractAppleSongId).orEmpty()
+                    if (id.isNotEmpty()) {
+                        matchedId = id
+                        break
+                    }
+                }
+                matchedId
             }
         }
 
@@ -1205,10 +1215,25 @@ object WebStreamingMusic {
         // YouTube Music / 网易云音乐 / QQ音乐：优先原生直连解析高音质音频流交给 ExoPlayer 秒播；受限时自动回退网页引擎
         if (isDirectService(service)) {
             if (trackId.isEmpty() && title.isNotBlank()) {
-                val q = listOfNotNull(title, artist.takeIf { it.isNotBlank() }).joinToString(" ")
-                trackId = runCatching {
-                    DirectMusicServiceApi.search(service, q).firstOrNull { it.type == "track" }?.ratingKey.orEmpty()
-                }.getOrDefault("")
+                val queries = TrackMatchVerifier.buildSearchQueries(title, artist)
+                for (q in queries) {
+                    val hit = runCatching {
+                        val hits = DirectMusicServiceApi.search(service, q)
+                        TrackMatchVerifier.selectBestServerTrack(
+                            candidates = hits,
+                            wantTitle = title,
+                            wantArtist = artist,
+                            wantDurationMs = meta?.durationMs ?: 0L,
+                        )
+                    }.getOrNull()
+                    if (hit != null) {
+                        trackId = hit.ratingKey
+                        break
+                    }
+                }
+                if (trackId.isEmpty()) {
+                    return Result.failure(IllegalStateException("未在 ${service.label} 中找到《$title》"))
+                }
             }
             val resolved = runCatching {
                 DirectMusicServiceApi.resolveAudioStream(service, trackId, title, artist)
@@ -1246,17 +1271,42 @@ object WebStreamingMusic {
             val remoteSt = SpotifyAppRemoteBridge.refreshStatus(context)
             if (remoteSt.canAttemptRemotePlayback) {
                 if (trackId.isEmpty() && title.isNotBlank()) {
-                    val q = listOfNotNull(title, artist.takeIf { it.isNotBlank() }).joinToString(" ")
-                    trackId = runCatching {
-                        SpotifyAppRemoteBridge.searchViaOAuth(context, q).firstOrNull { it.type == "track" }?.ratingKey.orEmpty()
-                    }.getOrDefault("")
+                    val queries = TrackMatchVerifier.buildSearchQueries(title, artist)
+                    for (q in queries) {
+                        val hit = runCatching {
+                            val hits = SpotifyAppRemoteBridge.searchViaOAuth(context, q)
+                            TrackMatchVerifier.selectBestServerTrack(
+                                candidates = hits,
+                                wantTitle = title,
+                                wantArtist = artist,
+                                wantDurationMs = meta?.durationMs ?: 0L,
+                            )
+                        }.getOrNull()
+                        if (hit != null) {
+                            trackId = hit.ratingKey
+                            break
+                        }
+                    }
+                    if (trackId.isEmpty() && isWebSpotifyLoggedIn(context)) {
+                        for (q in queries) {
+                            val hit = runCatching {
+                                val eng = ensureEngine(context, WebMusicService.SPOTIFY)
+                                val rawSearch = eng.callRpc("search", JSONObject().put("query", q), timeoutMs = 10_000L)
+                                TrackMatchVerifier.selectBestServerTrack(
+                                    candidates = parseServerItemsJson(WebMusicService.SPOTIFY, rawSearch),
+                                    wantTitle = title,
+                                    wantArtist = artist,
+                                    wantDurationMs = meta?.durationMs ?: 0L,
+                                )
+                            }.getOrNull()
+                            if (hit != null) {
+                                trackId = hit.ratingKey
+                                break
+                            }
+                        }
+                    }
                     if (trackId.isEmpty()) {
-                        trackId = runCatching {
-                            val eng = ensureEngine(context, WebMusicService.SPOTIFY)
-                            val rawSearch = eng.callRpc("search", JSONObject().put("query", q), timeoutMs = 10_000L)
-                            parseServerItemsJson(WebMusicService.SPOTIFY, rawSearch)
-                                .firstOrNull { it.type == "track" }?.ratingKey.orEmpty()
-                        }.getOrDefault("")
+                        return Result.failure(IllegalStateException("未在 Spotify 曲库中找到《$title》"))
                     }
                 }
                 engines[WebMusicService.SPOTIFY]?.pauseOnly()
@@ -1290,7 +1340,16 @@ object WebStreamingMusic {
             }
         }
 
+        if (activePlaySeq != effectiveSeq) {
+            return Result.failure(IllegalStateException("播放请求已被新切歌取代"))
+        }
         val engine = ensureEngine(context, service)
+        if (activePlaySeq != effectiveSeq) {
+            return Result.failure(IllegalStateException("播放请求已被新切歌取代"))
+        }
+        engine.evalFireAndForget(
+            "window.__voxBridge && window.__voxBridge.beginSwitch($effectiveSeq, ${JSONObject.quote(trackId)}, ${startPositionMs.coerceAtLeast(0L)}, ${JSONObject.quote(title)})",
+        )
         val args = JSONObject()
             .put("playSeq", effectiveSeq)
             .put("trackId", trackId)
@@ -1859,7 +1918,7 @@ object WebStreamingMusic {
 
         fun evalFireAndForget(js: String) {
             mainHandler.post {
-                if (js.contains(".pause()")) keepAwakeForAudio = false
+                if (js.contains(".pause()") || js.contains(".cancelAndPause()")) keepAwakeForAudio = false
                 if (js.contains(".resume()")) keepAwakeForAudio = true
                 webView.evaluateJavascript(js, null)
             }
@@ -1867,7 +1926,7 @@ object WebStreamingMusic {
 
         fun pauseOnly() {
             keepAwakeForAudio = false
-            evalFireAndForget("window.__voxBridge && window.__voxBridge.pause()")
+            evalFireAndForget("window.__voxBridge && (window.__voxBridge.cancelAndPause ? window.__voxBridge.cancelAndPause() : window.__voxBridge.pause())")
         }
 
         fun destroy() {
@@ -1884,6 +1943,9 @@ object WebStreamingMusic {
         private val appContext: Context,
         private val service: WebMusicService,
     ) {
+        @JavascriptInterface
+        fun getActivePlaySeq(): Long = activePlaySeq
+
         @JavascriptInterface
         fun onRpcResult(reqId: String, jsonPayload: String) {
             completeRpc(reqId, jsonPayload)
@@ -3149,11 +3211,14 @@ object WebStreamingMusic {
         var sData = await appleApi(mk, '/v1/catalog/' + sf + '/search', { term: queries[qi], types: 'songs', limit: 8 }, args);
         var songs = (((sData || {}).results || {}).songs || {}).data || [];
         if (songs.length) {
-          var matched = songs.find(function(s) {
-            return s && s.attributes && s.attributes.playParams && normTrackTitle(s.attributes.name) === wantT;
-          }) || (qi === 0 ? songs.find(function(s) {
-            return s && s.attributes && s.attributes.playParams;
-          }) : null);
+          var playable = songs.filter(function(s) { return s && s.attributes && s.attributes.playParams && s.id; });
+          var matched = pickBestWebTrackHit(
+            playable.map(function(s) {
+              return { id: String(s.id), title: s.attributes.name || '', artist: s.attributes.artistName || '', raw: s };
+            }),
+            args.title,
+            args.artist || ''
+          );
           if (matched && matched.id) {
             var mId = String(matched.id);
             if (tid && sf) window.__voxAppleTrackIdCache[cacheKey] = mId;
@@ -3181,7 +3246,9 @@ object WebStreamingMusic {
   async function playOnApple(args) {
     var reqSeq = Number(args && args.playSeq) || voxPlaySeq;
     var sf = await detectAppleStorefront(null, args, false);
+    if (isPlayCancelled(reqSeq)) return { ok: false, cancelled: true };
     var mk = await ensureAppleMusicKit(sf, args, false);
+    if (isPlayCancelled(reqSeq)) return { ok: false, cancelled: true };
     var mut = getAppleUserToken(mk, args);
     if (!mut && (!mk || !mk.isAuthorized)) {
       return { ok: false, error: 'Apple Music 登录状态已失效，请在音源设置中重新登录' };
@@ -3200,30 +3267,54 @@ object WebStreamingMusic {
     } else {
       trackId = await resolveAppleTrackIdForStorefront(mk, sf, rawTid, args);
     }
+    if (isPlayCancelled(reqSeq)) return { ok: false, cancelled: true };
     if (!trackId) return { ok: false, error: '未在 Apple Music 曲库中找到该歌曲' };
 
     if (mk && typeof mk.setQueue === 'function') {
       var playOnce = async function(idToPlay) {
+        if (isPlayCancelled(reqSeq)) return false;
         if (mut) unlockAppleFullPlayback(mk, sf);
         var queueArg = idToPlay.indexOf('i.') === 0 ? { librarySong: idToPlay, startPlaying: true } : { song: idToPlay, startPlaying: true };
         await mk.setQueue(queueArg);
+        if (isPlayCancelled(reqSeq)) {
+          runSafe(function() { mk.pause(); });
+          pauseAllWebMedia();
+          return false;
+        }
         if (mut) unlockAppleFullPlayback(mk, sf);
         if (!mk.isPlaying) {
           await mk.play();
         }
+        if (isPlayCancelled(reqSeq)) {
+          runSafe(function() { mk.pause(); });
+          pauseAllWebMedia();
+          return false;
+        }
+        return true;
       };
       try {
-        await playOnce(trackId);
+        var started = await playOnce(trackId);
+        if (!started || isPlayCancelled(reqSeq)) return { ok: false, cancelled: true };
         if (rawTid && sf && !window.__voxAppleTrackIdCache[cacheKey]) {
           window.__voxAppleTrackIdCache[cacheKey] = trackId;
         }
       } catch (playErr) {
+        if (isPlayCancelled(reqSeq)) return { ok: false, cancelled: true };
         window.__voxAppleMeSynced = false;
         sf = await detectAppleStorefront(mk, args, true);
+        if (isPlayCancelled(reqSeq)) return { ok: false, cancelled: true };
         await syncAppleMusicKitAuth(mk, sf, args, true);
+        if (isPlayCancelled(reqSeq)) return { ok: false, cancelled: true };
         sf = window.__voxAppleAccountStorefront || sf || (mk && mk.storefrontId);
         trackId = await resolveAppleTrackIdForStorefront(mk, sf, rawTid, args);
-        await playOnce(trackId);
+        if (isPlayCancelled(reqSeq)) return { ok: false, cancelled: true };
+        var retried = await playOnce(trackId);
+        if (!retried || isPlayCancelled(reqSeq)) return { ok: false, cancelled: true };
+      }
+      if (isPlayCancelled(reqSeq)) {
+        runSafe(function() { mk.pause(); });
+        pauseAllWebMedia();
+        return { ok: false, cancelled: true };
       }
       if (args.startPositionMs > 1000 && typeof mk.seekToTime === 'function') {
         var targetSec = args.startPositionMs / 1000.0;
@@ -3256,18 +3347,25 @@ object WebStreamingMusic {
     }
 
     // 回退路径：通过 Apple Music SPA 跳转单曲页触发官方页面播放器加载并起播
+    if (isPlayCancelled(reqSeq)) return { ok: false, cancelled: true };
     var targetPath = '/' + sf + '/song/' + trackId;
     window.history.pushState({}, '', targetPath);
     window.dispatchEvent(new PopStateEvent('popstate'));
     var deadline = Date.now() + 8000;
     while (Date.now() < deadline) {
+      if (isPlayCancelled(reqSeq)) return { ok: false, cancelled: true };
       await sleep(350);
+      if (isPlayCancelled(reqSeq)) return { ok: false, cancelled: true };
       var btn = document.querySelector('button[data-testid="click-action"]') ||
                 document.querySelector('.headings__subtitles button') ||
                 document.querySelector('main button[aria-label*="播放"], main button[aria-label*="Play"]');
       if (btn) {
         btn.click();
         await sleep(300);
+        if (isPlayCancelled(reqSeq)) {
+          pauseAllWebMedia();
+          return { ok: false, cancelled: true };
+        }
         return { ok: true };
       }
     }
@@ -3278,8 +3376,93 @@ object WebStreamingMusic {
     return String(s || '').toLowerCase().replace(/[\s\-_()（）\[\]【】·.,，。!?！？'"]/g, '');
   }
 
+  function stripWebTrackDecor(s) {
+    return String(s || '')
+      .replace(/^[【\[](?:歌詞|歌词|動態歌詞|动态歌词|mv|live|official)[】\]]\s*/i, '')
+      .replace(/\s*[\(（\[【]\s*(?:feat\.?|ft\.?|live|remix|ver\.?|version|remaster(?:ed)?|acoustic|explicit|clean|deluxe|radio\s*edit|dj[^\)\）\]】]*|伴奏|纯音乐|完整版|现场版).*?[\)）\]】]/gi, '')
+      .replace(/\s*[-–—]\s*(?:live|remix|remaster(?:ed)?|acoustic|single|ep|instrumental|dj.*|.*版|伴奏)$/i, '')
+      .trim();
+  }
+
+  function webArtistTokens(s) {
+    return String(s || '').split(/\s*(?:&|\/|、|,|，|\bfeat\.?\b|\bft\.?\b|\bwith\b|\s+[x×]\s+)\s*/i)
+      .map(function(x) { return normTrackTitle(x); })
+      .filter(Boolean);
+  }
+
+  function webHasCjk(s) {
+    return /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/.test(String(s || ''));
+  }
+
+  function webArtistMatches(wantArtist, candArtist, candTitleNorm) {
+    var wt = webArtistTokens(wantArtist);
+    if (!wt.length) return 1;
+    var ct = webArtistTokens(candArtist);
+    for (var i = 0; i < wt.length; i++) {
+      for (var j = 0; j < ct.length; j++) {
+        if (wt[i] === ct[j]) return 2;
+        var sh = wt[i].length <= ct[j].length ? wt[i] : ct[j];
+        var lo = wt[i].length <= ct[j].length ? ct[j] : wt[i];
+        var minL = webHasCjk(sh) ? 2 : 4;
+        if (sh.length >= minL && lo.indexOf(sh) >= 0) return 2;
+      }
+      var minT = webHasCjk(wt[i]) ? 2 : 4;
+      if (candTitleNorm && wt[i].length >= minT && candTitleNorm.indexOf(wt[i]) >= 0) return 2;
+    }
+    return ct.length ? 0 : 1;
+  }
+
+  function pickBestWebTrackHit(hits, wantTitle, wantArtist) {
+    var wantFull = normTrackTitle(wantTitle);
+    var wantCore = normTrackTitle(stripWebTrackDecor(wantTitle)) || wantFull;
+    if (!wantCore) return hits[0] || null;
+    var wantCjk = webHasCjk(wantCore);
+    var best = null;
+    var bestScore = 0;
+    for (var i = 0; i < hits.length; i++) {
+      var h = hits[i];
+      if (!h || !h.id || !h.title) continue;
+      var cf = normTrackTitle(h.title);
+      var cc = normTrackTitle(stripWebTrackDecor(h.title)) || cf;
+      if (!cc) continue;
+      var am = webArtistMatches(wantArtist, h.artist || '', cf);
+      var tl = 0;
+      if (wantFull === cf || wantCore === cc) {
+        tl = 3;
+      } else {
+        var sh = wantCore.length <= cc.length ? wantCore : cc;
+        var lo = wantCore.length <= cc.length ? cc : wantCore;
+        var minS = webHasCjk(sh) ? 2 : 4;
+        if (sh.length >= minS && lo.indexOf(sh) >= 0) {
+          tl = (sh.length * 2 >= lo.length || cf.indexOf(wantCore) >= 0) ? 2 : 1;
+        }
+      }
+      var candCjk = webHasCjk(cc);
+      var ok = (tl === 3 && (am >= 1 || wantCore.length >= 3)) ||
+               (tl === 2 && am >= 1) ||
+               (tl === 1 && am === 2) ||
+               (tl === 0 && am === 2 && wantCjk !== candCjk);
+      if (!ok) continue;
+      var sc = (tl === 3 ? 120 : tl === 2 ? 85 : tl === 1 ? 55 : 35) + (am === 2 ? 60 : am === 1 ? 15 : 0);
+      if (sc > bestScore) {
+        bestScore = sc;
+        best = h;
+      }
+    }
+    return best;
+  }
+
   function isPlayCancelled(reqSeq) {
-    return !!(reqSeq && reqSeq > 0 && reqSeq !== voxPlaySeq);
+    if (reqSeq && reqSeq > 0) {
+      if (reqSeq !== voxPlaySeq) return true;
+      try {
+        if (window.VoxMusicHost && typeof window.VoxMusicHost.getActivePlaySeq === 'function') {
+          var hostSeq = Number(window.VoxMusicHost.getActivePlaySeq()) || 0;
+          if (hostSeq > 0 && reqSeq !== hostSeq) return true;
+        }
+      } catch (e) {}
+    }
+    return false;
   }
 
   async function waitForSpotifyWebDevice(tok, reqSeq, maxWaitMs) {
@@ -3414,10 +3597,9 @@ object WebStreamingMusic {
       var q = (args.title + ' ' + (args.artist || '')).trim();
       var hits = await searchSpotifySmart(q);
       if (isPlayCancelled(reqSeq)) return { ok: false, cancelled: true };
-      var wantT = normTrackTitle(args.title);
-      var exact = hits.find(function(h) { return h && h.type === 'track' && h.id && normTrackTitle(h.title) === wantT; });
-      var firstTrack = exact || hits.find(function(h) { return h && h.type === 'track' && h.id; });
-      if (firstTrack) trackId = firstTrack.id;
+      var trackHits = hits.filter(function(h) { return h && h.type === 'track' && h.id; });
+      var bestHit = pickBestWebTrackHit(trackHits, args.title, args.artist || '');
+      if (bestHit) trackId = bestHit.id;
     }
     if (!trackId) return { ok: false, error: '未在 Spotify 曲库中找到该歌曲' };
     voxTargetTrackId = trackId;
@@ -3939,6 +4121,16 @@ object WebStreamingMusic {
     return { ok: true, navigating: true };
   }
 
+  function isHostSeqSuperseded(reqSeq) {
+    try {
+      if (reqSeq && reqSeq > 0 && window.VoxMusicHost && typeof window.VoxMusicHost.getActivePlaySeq === 'function') {
+        var hostSeq = Number(window.VoxMusicHost.getActivePlaySeq()) || 0;
+        if (hostSeq > 0 && reqSeq !== hostSeq) return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
   // 若上一步是通过整页跳转直达 /track/<id>，新页面加载完毕后自动接续执行精确点播
   if (isSpotify) {
     (async function resumePendingSpotifyNavPlay() {
@@ -3948,6 +4140,7 @@ object WebStreamingMusic {
         sessionStorage.removeItem('__voxPendingSpotifyPlay');
         var p = JSON.parse(raw);
         if (!p || !p.trackId || (Date.now() - (p.ts || 0)) > 20000) return;
+        if (isHostSeqSuperseded(p.playSeq)) return;
         if (location.pathname.indexOf('/track/' + p.trackId) !== 0) return;
         if (p.playSeq && p.playSeq > voxPlaySeq) {
           markTrackSwitching(p.playSeq, p.trackId, p.startPosMs || 0, p.title || '');
@@ -3974,7 +4167,7 @@ object WebStreamingMusic {
         var raw = sessionStorage.getItem('__voxPendingWebPlay');
         if (!raw) return;
         var p = JSON.parse(raw);
-        if (!p || (Date.now() - (p.ts || 0)) > 35000) {
+        if (!p || (Date.now() - (p.ts || 0)) > 35000 || isHostSeqSuperseded(p.playSeq)) {
           sessionStorage.removeItem('__voxPendingWebPlay');
           return;
         }
@@ -4008,6 +4201,22 @@ object WebStreamingMusic {
     beginSwitch: function(seq, trackId, startPosMs, title) {
       markTrackSwitching(seq, trackId, startPosMs, title);
       pushSnapshot(false);
+    },
+    cancelAndPause: function() {
+      voxPlaySeq = 0;
+      voxSwitching = false;
+      voxSawTargetProgress = false;
+      voxEndedDispatched = true;
+      try { sessionStorage.removeItem('__voxPendingWebPlay'); } catch (e) {}
+      try { sessionStorage.removeItem('__voxPendingSpotifyPlay'); } catch (e) {}
+      if (isApple && window.MusicKit) {
+        var mk = runSafe(function(){ return window.MusicKit.getInstance(); });
+        if (mk) runSafe(function(){ mk.pause(); });
+      }
+      if (window.__voxActionHandlers && window.__voxActionHandlers.pause) {
+        runSafe(function(){ window.__voxActionHandlers.pause(); });
+      }
+      pauseAllWebMedia();
     },
     resume: function() {
       if (isApple && window.MusicKit) {

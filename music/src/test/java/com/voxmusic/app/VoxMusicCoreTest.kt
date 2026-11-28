@@ -947,4 +947,121 @@ class VoxMusicCoreTest {
         com.voxmusic.app.music.YouTubeMusicApi.recordDirectStreamProbeOutcome(succeeded = true, nowMs = 60_000L)
         assertEquals(false, com.voxmusic.app.music.YouTubeMusicApi.shouldSkipDirectStreamProbe(61_000L))
     }
+
+    @Test
+    fun trackMatchVerifierRejectsUnrelatedSpotifySearchFallbacksAndPreservesValidMatches() {
+        fun track(id: String, title: String, artist: String, durationMs: Long = 0L) =
+            com.voxmusic.app.media.CatalogItem(
+                ratingKey = id,
+                type = "track",
+                title = title,
+                grandparentTitle = artist,
+                durationMs = durationMs,
+            )
+
+        // 1. 真机复现 3 例错播必须全部拒绝，避免短路跨音源兜底
+        assertNull(
+            com.voxmusic.app.music.TrackMatchVerifier.selectBestCatalogTrack(
+                candidates = listOf(track("sp_airen", "哀人", "門尼", 251_571L)),
+                wantTitle = "可以刪了你的微信嗎",
+                wantArtist = "王毅",
+                wantDurationMs = 210_000L,
+            ),
+        )
+        assertNull(
+            com.voxmusic.app.music.TrackMatchVerifier.selectBestCatalogTrack(
+                candidates = listOf(track("sp_dj", "零度结冰（Dj阿豪 Electro Mix） - DJSrue版伴奏", "云音阁")),
+                wantTitle = "次元破壁機 (feat. GZ_Beatz)",
+                wantArtist = "吉丁Kiddin",
+            ),
+        )
+        assertNull(
+            com.voxmusic.app.music.TrackMatchVerifier.selectBestCatalogTrack(
+                candidates = listOf(track("sp_lil", "我很傻", "Lilmilk")),
+                wantTitle = "關于我們",
+                wantArtist = "1-SW吳迪 & Lil-JX",
+            ),
+        )
+        // 同歌手但同语种不同歌名也必须拒绝
+        assertNull(
+            com.voxmusic.app.music.TrackMatchVerifier.selectBestCatalogTrack(
+                candidates = listOf(track("sp_other", "我想你", "王毅")),
+                wantTitle = "可以刪了你的微信嗎",
+                wantArtist = "王毅",
+            ),
+        )
+
+        // 2. 真机实测正常曲目（含繁简、Live/feat 装饰、歌手别名包含、同歌手跨语种译名）必须准确命中
+        assertEquals(
+            "sp_party",
+            com.voxmusic.app.music.TrackMatchVerifier.selectBestCatalogTrack(
+                candidates = listOf(track("sp_party", "Partyology", "短跑小说", 230_000L)),
+                wantTitle = "派對學問",
+                wantArtist = "短跑小說",
+                wantDurationMs = 231_000L,
+            )?.ratingKey,
+        )
+        assertEquals(
+            "sp_daughters",
+            com.voxmusic.app.music.TrackMatchVerifier.selectBestCatalogTrack(
+                candidates = listOf(track("sp_daughters", "老張的三个女儿", "梁文福")),
+                wantTitle = "老張的三個女兒",
+                wantArtist = "梁文福",
+            )?.ratingKey,
+        )
+        assertEquals(
+            "sp_lohan",
+            com.voxmusic.app.music.TrackMatchVerifier.selectBestCatalogTrack(
+                candidates = listOf(track("sp_lohan", "狠角色", "羅漢Lohan")),
+                wantTitle = "狠角色",
+                wantArtist = "Lohan",
+            )?.ratingKey,
+        )
+        assertEquals(
+            "sp_zhuanghuo",
+            com.voxmusic.app.music.TrackMatchVerifier.selectBestCatalogTrack(
+                candidates = listOf(track("sp_zhuanghuo", "装货 - Live", "薛之謙 / 歐陽娜娜")),
+                wantTitle = "裝貨 (Live)",
+                wantArtist = "薛之謙 & 歐陽娜娜",
+            )?.ratingKey,
+        )
+        // YouTube 歌词搬运视频（标题含歌手名与歌名、频道为搬运号）应可命中
+        assertEquals(
+            "yt_weixin",
+            com.voxmusic.app.music.TrackMatchVerifier.selectBestCatalogTrack(
+                candidates = listOf(track("yt_weixin", "王毅 - 可以刪了你的微信嗎 (動態歌詞)", "某歌词频道")),
+                wantTitle = "可以刪了你的微信嗎",
+                wantArtist = "王毅",
+            )?.ratingKey,
+        )
+
+        // 3. SpotifyAppRemote 跨区 Track Relinking 核验：拦截冷启动残留错歌，放行同曲重链
+        assertEquals(
+            false,
+            com.voxmusic.app.music.TrackMatchVerifier.isLikelyTrackRelink(
+                expectedTitle = "可以刪了你的微信嗎",
+                expectedArtist = "王毅",
+                reportedTitle = "哀人",
+                reportedArtist = "門尼",
+            ),
+        )
+        assertEquals(
+            true,
+            com.voxmusic.app.music.TrackMatchVerifier.isLikelyTrackRelink(
+                expectedTitle = "裝貨 (Live)",
+                expectedArtist = "薛之謙 & 歐陽娜娜",
+                reportedTitle = "装货 - Live",
+                reportedArtist = "薛之謙 / 歐陽娜娜",
+            ),
+        )
+        assertEquals(
+            true,
+            com.voxmusic.app.music.TrackMatchVerifier.isLikelyTrackRelink(
+                expectedTitle = "派對學問",
+                expectedArtist = "短跑小說",
+                reportedTitle = "Partyology",
+                reportedArtist = "短跑小说",
+            ),
+        )
+    }
 }

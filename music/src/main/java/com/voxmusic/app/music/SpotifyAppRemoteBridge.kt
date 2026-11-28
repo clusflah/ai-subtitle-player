@@ -113,6 +113,12 @@ object SpotifyAppRemoteBridge {
     private var targetTrackUri: String? = null
 
     @Volatile
+    private var targetTrackTitle: String = ""
+
+    @Volatile
+    private var targetTrackArtist: String = ""
+
+    @Volatile
     private var stalePreviousUri: String? = null
 
     @Volatile
@@ -957,11 +963,20 @@ object SpotifyAppRemoteBridge {
 
         var resolvedId = trackId.trim()
         if (resolvedId.isEmpty() && title.isNotBlank()) {
-            val q = listOfNotNull(title, artist.takeIf { it.isNotBlank() }).joinToString(" ")
-            resolvedId = searchViaOAuth(context, q).firstOrNull { it.type == "track" }?.ratingKey.orEmpty()
+            for (q in TrackMatchVerifier.buildSearchQueries(title, artist)) {
+                val hit = TrackMatchVerifier.selectBestCatalogTrack(
+                    candidates = searchViaOAuth(context, q),
+                    wantTitle = title,
+                    wantArtist = artist,
+                )
+                if (hit != null) {
+                    resolvedId = hit.ratingKey
+                    break
+                }
+            }
         }
         if (resolvedId.isEmpty()) {
-            return Result.failure(IllegalStateException("缺少 Spotify 曲目 ID"))
+            return Result.failure(IllegalStateException("未在 Spotify 曲库中找到该歌曲"))
         }
 
         val remote = connectRemote(context, showAuthView = true, timeoutMs = 4_500L).getOrElse { err ->
@@ -974,6 +989,8 @@ object SpotifyAppRemoteBridge {
         stalePreviousUri = if (!prevPlayingUri.isNullOrBlank() && prevPlayingUri != spotifyUri) prevPlayingUri else null
         commandSentElapsedMs = SystemClock.elapsedRealtime()
         targetTrackUri = spotifyUri
+        targetTrackTitle = title.trim()
+        targetTrackArtist = artist.trim()
         targetPlaySeq = playSeq.takeIf { it > 0L } ?: WebStreamingMusic.activePlaySeq
         startTargetPosMs = startPositionMs.coerceAtLeast(0L)
         sawTargetTrackPlaying = false
@@ -1070,6 +1087,8 @@ object SpotifyAppRemoteBridge {
         tickerJob = null
         _status.value = _status.value.copy(activeForCurrentTrack = false)
         targetTrackUri = null
+        targetTrackTitle = ""
+        targetTrackArtist = ""
         targetPlaySeq = 0L
         stalePreviousUri = null
     }
@@ -1089,6 +1108,8 @@ object SpotifyAppRemoteBridge {
         activeRemote = null
         latestPlayerState = null
         targetTrackUri = null
+        targetTrackTitle = ""
+        targetTrackArtist = ""
         stalePreviousUri = null
         _status.value = _status.value.copy(remoteConnected = false, activeForCurrentTrack = false)
     }
@@ -1139,15 +1160,44 @@ object SpotifyAppRemoteBridge {
 
         val snapSeq = targetPlaySeq.takeIf { it > 0L } ?: WebStreamingMusic.activePlaySeq
 
-        // 切歌初期过滤上一首残留状态，同时兼容 Spotify 跨区曲目自动重链（Track Relinking）
+        val artistNames = tr?.artists
+            ?.mapNotNull { it?.name?.trim()?.takeIf(String::isNotEmpty) }
+            ?.joinToString(" / ")
+            ?.ifBlank { tr.artist?.name.orEmpty() }
+            ?: tr?.artist?.name.orEmpty()
+
+        // 切歌初期过滤上一首残留状态，同时仅在歌名/歌手确实吻合时允许 Spotify 跨区曲目自动重链（Track Relinking）
         if (!sawTargetTrackPlaying && curUri.isNotEmpty()) {
             val stale = stalePreviousUri
             if (stale != null && curUri == stale) {
                 return
             }
             if (wantUri != null && curUri != wantUri && curUri.startsWith("spotify:track:")) {
-                targetTrackUri = curUri
-                wantUri = curUri
+                if (TrackMatchVerifier.isLikelyTrackRelink(
+                        expectedTitle = targetTrackTitle,
+                        expectedArtist = targetTrackArtist,
+                        reportedTitle = tr?.name.orEmpty(),
+                        reportedArtist = artistNames,
+                    )
+                ) {
+                    targetTrackUri = curUri
+                    wantUri = curUri
+                } else {
+                    if (sinceCmdMs < 6_000L) {
+                        WebStreamingMusic.dispatchSnapshotObj(
+                            WebStreamingMusic.PlaybackSnapshot(
+                                service = WebMusicService.SPOTIFY,
+                                playSeq = snapSeq,
+                                switching = false,
+                                playing = false,
+                                buffering = true,
+                                positionMs = startTargetPosMs,
+                                durationMs = 0L,
+                            ),
+                        )
+                    }
+                    return
+                }
             }
         }
 
@@ -1203,11 +1253,9 @@ object SpotifyAppRemoteBridge {
             return
         }
 
-        val artistNames = tr?.artists
-            ?.mapNotNull { it?.name?.trim()?.takeIf(String::isNotEmpty) }
-            ?.joinToString(" / ")
-            ?.ifBlank { tr.artist?.name.orEmpty() }
-            ?: tr?.artist?.name.orEmpty()
+        if (wantUri != null && curUri != wantUri && !sawTargetTrackPlaying && !naturalEnded) {
+            return
+        }
 
         val coverUrl = spotifyImageUriToHttps(tr?.imageUri?.raw)
         val snap = WebStreamingMusic.PlaybackSnapshot(

@@ -651,8 +651,17 @@ object DirectMusicServiceApi {
     ): ResolvedAudioStream? {
         var videoId = trackId.trim()
         if (videoId.isEmpty() && title.isNotBlank()) {
-            val q = listOfNotNull(title, artist.takeIf { it.isNotBlank() }).joinToString(" ")
-            videoId = searchYouTube(cookies, q).firstOrNull { it.type == "track" }?.ratingKey.orEmpty()
+            for (q in TrackMatchVerifier.buildSearchQueries(title, artist)) {
+                val hit = TrackMatchVerifier.selectBestServerTrack(
+                    candidates = searchYouTube(cookies, q),
+                    wantTitle = title,
+                    wantArtist = artist,
+                )
+                if (hit != null) {
+                    videoId = hit.ratingKey
+                    break
+                }
+            }
         }
         if (videoId.isEmpty()) return null
 
@@ -1064,8 +1073,18 @@ object DirectMusicServiceApi {
     ): ResolvedAudioStream? {
         var songId = trackId.trim()
         if (songId.isEmpty() && title.isNotBlank()) {
-            val q = listOfNotNull(title, artist.takeIf { it.isNotBlank() }).joinToString(" ")
-            songId = MusicDiscoverRepository.fetchNeteaseSearch(q, 5).firstOrNull()?.neteaseId.orEmpty()
+            for (q in TrackMatchVerifier.buildSearchQueries(title, artist)) {
+                val hit = TrackMatchVerifier.selectBestDiscoverTrack(
+                    candidates = MusicDiscoverRepository.fetchNeteaseSearch(q, 8),
+                    wantTitle = title,
+                    wantArtist = artist,
+                )
+                val id = hit?.neteaseId.orEmpty()
+                if (id.isNotEmpty()) {
+                    songId = id
+                    break
+                }
+            }
         }
         if (songId.isEmpty()) return null
 
@@ -1499,9 +1518,17 @@ object DirectMusicServiceApi {
     ): ResolvedAudioStream? {
         var songMid = trackId.trim()
         if (songMid.isEmpty() && title.isNotBlank()) {
-            val q = listOfNotNull(title, artist.takeIf { it.isNotBlank() }).joinToString(" ")
-            val hit = searchQq(cookies, q).firstOrNull { it.type == "track" }
-            songMid = hit?.ratingKey.orEmpty()
+            for (q in TrackMatchVerifier.buildSearchQueries(title, artist)) {
+                val hit = TrackMatchVerifier.selectBestServerTrack(
+                    candidates = searchQq(cookies, q),
+                    wantTitle = title,
+                    wantArtist = artist,
+                )
+                if (hit != null) {
+                    songMid = hit.ratingKey
+                    break
+                }
+            }
         }
         if (songMid.isEmpty()) return null
 

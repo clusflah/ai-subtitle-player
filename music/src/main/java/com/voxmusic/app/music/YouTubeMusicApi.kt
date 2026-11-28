@@ -550,8 +550,17 @@ object YouTubeMusicApi {
     ): ResolvedAudioStream? {
         var videoId = trackId.trim()
         if (videoId.isEmpty() && title.isNotBlank()) {
-            val q = listOfNotNull(title, artist.takeIf { it.isNotBlank() }).joinToString(" ")
-            videoId = searchYouTube(cookies, q).firstOrNull { it.type == "track" }?.ratingKey.orEmpty()
+            for (q in TrackMatchVerifier.buildSearchQueries(title, artist)) {
+                val hit = TrackMatchVerifier.selectBestCatalogTrack(
+                    candidates = searchYouTube(cookies, q),
+                    wantTitle = title,
+                    wantArtist = artist,
+                )
+                if (hit != null) {
+                    videoId = hit.ratingKey
+                    break
+                }
+            }
         }
         if (videoId.isEmpty()) return null
 
