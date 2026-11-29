@@ -142,6 +142,7 @@ fun MusicTabScreen(
     onBarsVisibleChange: ((Boolean) -> Unit)? = null,
     onRequestPermission: () -> Unit,
     onOpenAppSettings: () -> Unit,
+    onOpenSongRecognize: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val tv = LocalTv.current
@@ -362,12 +363,20 @@ fun MusicTabScreen(
             externalHoldVisible = anyOverlayOpen,
             onBarsVisibleChange = onBarsVisibleChange,
             topTrailingContent = {
-                MusicSourcePill(
-                    spec = effectiveSpec,
-                    server = activeServer,
-                    loggedIn = effectiveSpec.webService?.let { it in loggedInWebServices } ?: true,
-                    onClick = { showSourceSettings = true },
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (onOpenSongRecognize != null) {
+                        SongRecognizePillButton(onClick = onOpenSongRecognize)
+                    }
+                    MusicSourcePill(
+                        spec = effectiveSpec,
+                        server = activeServer,
+                        loggedIn = effectiveSpec.webService?.let { it in loggedInWebServices } ?: true,
+                        onClick = { showSourceSettings = true },
+                    )
+                }
             },
             libraryTabContent = {
                 MusicLibraryBrowser(
@@ -700,6 +709,27 @@ internal fun resolveSourceStatusDotColor(
         }
         null -> fallbackAccent
         else -> webBlue
+    }
+}
+
+@Composable
+private fun SongRecognizePillButton(onClick: () -> Unit) {
+    val tokens = playerSurfaceTokens(isAppDarkTheme())
+    Box(
+        modifier = Modifier
+            .size(30.dp)
+            .tvFocusRing(CircleShape, color = tokens.focusRing)
+            .clip(CircleShape)
+            .background(tokens.pillBg)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            AppIcons.GraphicEq,
+            contentDescription = "听音识歌",
+            tint = tokens.inkPrimary.copy(alpha = 0.88f),
+            modifier = Modifier.size(16.dp),
+        )
     }
 }
 

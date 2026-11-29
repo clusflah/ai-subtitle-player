@@ -9,8 +9,13 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.os.SystemClock
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
@@ -24,11 +29,13 @@ import java.io.ByteArrayInputStream
 import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -36,11 +43,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -67,13 +77,24 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -97,8 +118,10 @@ import com.voxmusic.app.media.CatalogItem
 import com.voxmusic.app.media.TrackMetadataRegistry
 import com.voxmusic.app.net.AppProxy
 import com.voxmusic.app.ui.AppIcons
+import com.voxmusic.app.ui.LocalTv
 import com.voxmusic.app.ui.Orange
 import com.voxmusic.app.ui.WebMusicServiceIcon
+import com.voxmusic.app.ui.tvFocusRing
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -4606,12 +4629,185 @@ fun WebMusicLoginDialog(
 
     val showingWebView = service != WebMusicService.SPOTIFY || spotifyTab == 1 || pkceWebFlowActive
 
-    BackHandler {
-        if (pkceWebFlowActive) {
-            pkceWebFlowActive = false
-            spotifyTab = 0
-            return@BackHandler
+    // 电视遥控器虚拟光标：支持方向键移动光标、滚动页面、确认键点击输入框并自动呼出系统软键盘、顶边按上返回顶栏
+    val tv = LocalTv.current
+    var tvCursorActive by remember(tv) { mutableStateOf(tv) }
+    var cursor by remember { mutableStateOf<Offset?>(null) }
+    var webFocused by remember { mutableStateOf(false) }
+    val toolbarFocus = remember { FocusRequester() }
+    val webFocus = remember { FocusRequester() }
+    val touchDown = remember { LongArray(1) }
+    val lastKeySig = remember { LongArray(4) { Long.MIN_VALUE } }
+
+    fun activeWebView(): WebView? {
+        val c = popupContainer
+        if (c != null && c.childCount > 0) {
+            (c.getChildAt(c.childCount - 1) as? WebView)?.let { return it }
         }
+        return mainWebView
+    }
+
+    fun isImeVisible(v: View): Boolean =
+        ViewCompat.getRootWindowInsets(v)?.isVisible(WindowInsetsCompat.Type.ime()) == true
+
+    fun focusWebCursor() {
+        runCatching { webFocus.requestFocus() }
+        activeWebView()?.let { w ->
+            w.isFocusable = true
+            w.isFocusableInTouchMode = true
+            w.requestFocus()
+        }
+        webFocused = true
+    }
+
+    fun dispatchWebTouch(w: WebView, at: Offset, action: Int) {
+        val now = SystemClock.uptimeMillis()
+        if (action == MotionEvent.ACTION_DOWN) touchDown[0] = now
+        val ev = MotionEvent.obtain(touchDown[0], now, action, at.x, at.y, 0)
+        ev.source = InputDevice.SOURCE_TOUCHSCREEN
+        w.dispatchTouchEvent(ev)
+        ev.recycle()
+    }
+
+    fun focusEditableAndShowIme(w: WebView, fx: Float, fy: Float) {
+        w.postDelayed(
+            {
+                runCatching {
+                    val js = """
+                        (function(fx,fy){
+                          function isEdit(n){
+                            if(!n) return false;
+                            var t=(n.tagName||'').toLowerCase();
+                            if(t==='textarea'||n.isContentEditable) return true;
+                            if(t==='input'){
+                              var tp=(n.type||'text').toLowerCase();
+                              return tp!=='button'&&tp!=='submit'&&tp!=='checkbox'&&tp!=='radio'&&tp!=='hidden';
+                            }
+                            return false;
+                          }
+                          var el=document.activeElement;
+                          if(!isEdit(el)){
+                            var hit=document.elementFromPoint(fx*innerWidth,fy*innerHeight);
+                            if(hit){
+                              if(isEdit(hit)){ hit.focus(); el=hit; }
+                              else {
+                                var lbl=hit.closest?hit.closest('label'):null;
+                                if(lbl&&lbl.control&&isEdit(lbl.control)){ lbl.control.focus(); el=lbl.control; }
+                                else {
+                                  var inner=hit.querySelector?hit.querySelector('input:not([type=hidden]):not([type=button]):not([type=submit]),textarea,[contenteditable=true]'):null;
+                                  if(inner&&isEdit(inner)){ inner.focus(); el=inner; }
+                                }
+                              }
+                            }
+                          }
+                          return isEdit(el);
+                        })($fx,$fy)
+                    """.trimIndent()
+                    w.evaluateJavascript(js) { res ->
+                        if (res?.trim() == "true") {
+                            w.isFocusable = true
+                            w.isFocusableInTouchMode = true
+                            w.requestFocus()
+                            val imm = w.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                            imm?.showSoftInput(w, InputMethodManager.SHOW_IMPLICIT)
+                        }
+                    }
+                }
+            },
+            70L,
+        )
+    }
+
+    fun tvCursorKey(w: WebView, keyCode: Int, e: KeyEvent): Boolean {
+        val dx = when (keyCode) { KeyEvent.KEYCODE_DPAD_LEFT -> -1; KeyEvent.KEYCODE_DPAD_RIGHT -> 1; else -> 0 }
+        val dy = when (keyCode) { KeyEvent.KEYCODE_DPAD_UP -> -1; KeyEvent.KEYCODE_DPAD_DOWN -> 1; else -> 0 }
+        val click = keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER ||
+            keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER
+        if (dx == 0 && dy == 0 && !click) return false
+        if (isImeVisible(w)) return false
+        // 避免 Compose onPreviewKeyEvent 与原生 WebView dispatchKeyEventPreIme 重复消费同一按键事件
+        if (lastKeySig[0] == e.downTime && lastKeySig[1] == e.eventTime &&
+            lastKeySig[2] == e.action.toLong() && lastKeySig[3] == keyCode.toLong()
+        ) {
+            return true
+        }
+        lastKeySig[0] = e.downTime
+        lastKeySig[1] = e.eventTime
+        lastKeySig[2] = e.action.toLong()
+        lastKeySig[3] = keyCode.toLong()
+
+        tvCursorActive = true
+        webFocused = true
+        if (w.width <= 1 || w.height <= 1) return false
+        val widthPx = w.width
+        val heightPx = w.height
+        val c = cursor ?: Offset(widthPx / 2f, heightPx * 0.48f)
+        cursor = c
+        if (click) {
+            if (e.action == KeyEvent.ACTION_DOWN && e.repeatCount == 0) {
+                w.isFocusable = true
+                w.isFocusableInTouchMode = true
+                w.requestFocus()
+                dispatchWebTouch(w, c, MotionEvent.ACTION_DOWN)
+            } else if (e.action == KeyEvent.ACTION_UP) {
+                dispatchWebTouch(w, c, MotionEvent.ACTION_UP)
+                focusEditableAndShowIme(w, c.x / widthPx, c.y / heightPx)
+            }
+            return true
+        }
+        if (e.action != KeyEvent.ACTION_DOWN) return true
+        val density = w.resources.displayMetrics.density
+        val step = density * 10f * (1 + minOf(e.repeatCount, 24) / 4f)
+        val maxX = (widthPx - 1).toFloat()
+        val maxY = (heightPx - 1).toFloat()
+        val nx = (c.x + dx * step).coerceIn(0f, maxX)
+        val ny = (c.y + dy * step).coerceIn(0f, maxY)
+        val overX = dx != 0 && nx == c.x
+        val overY = dy != 0 && ny == c.y
+        if (overY && dy < 0 && e.repeatCount == 0 && !w.canScrollVertically(-1)) {
+            webFocused = false
+            runCatching { toolbarFocus.requestFocus() }
+            return true
+        }
+        if (overX || overY) {
+            w.evaluateJavascript(
+                "(function(fx,fy,ux,uy){var dx=ux*innerWidth*0.25,dy=uy*innerHeight*0.25;" +
+                    "function can(e){var s=getComputedStyle(e);if(dy){if(!/(auto|scroll|overlay)/.test(s.overflowY))return false;" +
+                    "return dy>0?e.scrollTop+e.clientHeight<e.scrollHeight-1:e.scrollTop>0}" +
+                    "if(!/(auto|scroll|overlay)/.test(s.overflowX))return false;return dx>0?e.scrollLeft+e.clientWidth<e.scrollWidth-1:e.scrollLeft>0}" +
+                    "function up(e){while(e&&e!==document.body&&e!==document.documentElement){if(can(e))return e;e=e.parentElement}return null}" +
+                    "var t=up(document.elementFromPoint(fx*innerWidth,fy*innerHeight))||up(document.elementFromPoint(innerWidth/2,innerHeight/2));" +
+                    "try{(t||window).scrollBy({left:dx,top:dy,behavior:'smooth'})}catch(e){if(t){t.scrollLeft+=dx;t.scrollTop+=dy}else window.scrollBy(dx,dy)}})" +
+                    "(${c.x / widthPx},${c.y / heightPx},${if (overX) dx else 0},${if (overY) dy else 0})",
+                null,
+            )
+        }
+        cursor = Offset(nx, ny)
+        return true
+    }
+
+    fun createLoginWebView(ctx: Context): WebView = object : WebView(ctx) {
+        override fun dispatchKeyEventPreIme(event: KeyEvent): Boolean {
+            if (!isImeVisible(this) && tvCursorKey(this, event.keyCode, event)) {
+                return true
+            }
+            return super.dispatchKeyEventPreIme(event)
+        }
+    }.apply {
+        isFocusable = true
+        isFocusableInTouchMode = true
+        setOnKeyListener { v, keyCode, e -> !isImeVisible(v) && tvCursorKey(v as WebView, keyCode, e) }
+    }
+
+    // 电视进入网页登录态时自动聚焦网页并显示虚拟光标，遥控器直接操作输入框与按钮
+    LaunchedEffect(showingWebView, mainWebView, hasPopup, tv) {
+        if (showingWebView && mainWebView != null && (tv || tvCursorActive)) {
+            delay(160L)
+            focusWebCursor()
+        }
+    }
+
+    val handleBack: () -> Unit = {
         val container = popupContainer
         if (showingWebView && container != null && container.childCount > 1) {
             val topChild = container.getChildAt(container.childCount - 1) as? WebView
@@ -4621,13 +4817,19 @@ fun WebMusicLoginDialog(
                 container.removeViewAt(container.childCount - 1)
                 topChild?.destroy()
                 hasPopup = container.childCount > 1
+                if (tv || tvCursorActive) focusWebCursor()
             }
         } else if (showingWebView && mainWebView?.canGoBack() == true) {
             mainWebView?.goBack()
+        } else if (pkceWebFlowActive) {
+            pkceWebFlowActive = false
+            spotifyTab = 0
         } else {
             onDismiss()
         }
     }
+
+    BackHandler { handleBack() }
 
     DisposableEffect(service) {
         if (service == WebMusicService.SPOTIFY) {
@@ -4648,18 +4850,30 @@ fun WebMusicLoginDialog(
     }
 
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = handleBack,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
         Surface(
             modifier = Modifier.fillMaxSize(),
             color = MaterialTheme.colorScheme.background,
         ) {
-            Column(Modifier.fillMaxSize().statusBarsPadding()) {
+            Column(Modifier.fillMaxSize().statusBarsPadding().imePadding()) {
+                val showSpotifyTabs = service == WebMusicService.SPOTIFY && !pkceWebFlowActive
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                        .onPreviewKeyEvent { e ->
+                            if (showingWebView && !showSpotifyTabs &&
+                                e.nativeKeyEvent.action == KeyEvent.ACTION_DOWN &&
+                                e.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_DOWN
+                            ) {
+                                focusWebCursor()
+                                true
+                            } else {
+                                false
+                            }
+                        },
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     IconButton(
@@ -4671,6 +4885,9 @@ fun WebMusicLoginDialog(
                                 onDismiss()
                             }
                         },
+                        modifier = Modifier
+                            .focusRequester(toolbarFocus)
+                            .tvFocusRing(CircleShape),
                     ) {
                         Icon(AppIcons.Close, contentDescription = "关闭")
                     }
@@ -4686,6 +4903,8 @@ fun WebMusicLoginDialog(
                         )
                         Text(
                             text = when {
+                                showingWebView && (tv || tvCursorActive) ->
+                                    "遥控器方向键移动光标，确认键点击输入框/按钮，顶边按上返回顶栏"
                                 pkceWebFlowActive -> "请在下方点击同意授权以启用官方客户端高音质联动"
                                 !showingWebView -> "优先通过本机官方 Spotify 发声，不可用时自动回退网页播放"
                                 hasPopup -> "请在安全认证窗口完成验证"
@@ -4698,7 +4917,10 @@ fun WebMusicLoginDialog(
                         )
                     }
                     if (showingWebView) {
-                        IconButton(onClick = { mainWebView?.reload() }) {
+                        IconButton(
+                            onClick = { mainWebView?.reload() },
+                            modifier = Modifier.tvFocusRing(CircleShape),
+                        ) {
                             Icon(AppIcons.Refresh, contentDescription = "刷新")
                         }
                         if (!pkceWebFlowActive) {
@@ -4706,7 +4928,9 @@ fun WebMusicLoginDialog(
                                 onClick = { finishLogin() },
                                 colors = ButtonDefaults.buttonColors(containerColor = Orange, contentColor = Color.White),
                                 shape = RoundedCornerShape(50),
-                                modifier = Modifier.height(34.dp),
+                                modifier = Modifier
+                                    .height(34.dp)
+                                    .tvFocusRing(RoundedCornerShape(50)),
                             ) {
                                 Text("我已登录", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             }
@@ -4714,14 +4938,25 @@ fun WebMusicLoginDialog(
                     }
                 }
 
-                if (service == WebMusicService.SPOTIFY && !pkceWebFlowActive) {
+                if (showSpotifyTabs) {
                     Row(
                         Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 12.dp, vertical = 4.dp)
                             .clip(RoundedCornerShape(10.dp))
                             .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
-                            .padding(3.dp),
+                            .padding(3.dp)
+                            .onPreviewKeyEvent { e ->
+                                if (showingWebView &&
+                                    e.nativeKeyEvent.action == KeyEvent.ACTION_DOWN &&
+                                    e.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_DOWN
+                                ) {
+                                    focusWebCursor()
+                                    true
+                                } else {
+                                    false
+                                }
+                            },
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         val spotifyGreen = Color(0xFF1ED760)
@@ -4733,6 +4968,7 @@ fun WebMusicLoginDialog(
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
+                                    .tvFocusRing(RoundedCornerShape(8.dp))
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(if (selected) spotifyGreen.copy(alpha = 0.22f) else Color.Transparent)
                                     .clickable {
@@ -5015,12 +5251,24 @@ fun WebMusicLoginDialog(
                         Spacer(Modifier.height(12.dp))
                     }
                 } else {
-                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                    BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                        val viewWidth = maxWidth
+                        val viewHeight = maxHeight
                         AndroidView(
-                            modifier = Modifier.fillMaxSize(),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .focusRequester(webFocus)
+                                .onFocusChanged { webFocused = it.hasFocus }
+                                .onPreviewKeyEvent { e ->
+                                    val w = activeWebView()
+                                    w != null && !isImeVisible(w) && tvCursorKey(w, e.nativeKeyEvent.keyCode, e.nativeKeyEvent)
+                                },
                             factory = { ctx ->
-                                val container = FrameLayout(ctx)
-                                val wv = WebView(ctx).apply {
+                                val container = FrameLayout(ctx).apply {
+                                    isFocusable = false
+                                    isFocusableInTouchMode = false
+                                }
+                                val wv = createLoginWebView(ctx).apply {
                                     layoutParams = FrameLayout.LayoutParams(
                                         ViewGroup.LayoutParams.MATCH_PARENT,
                                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -5079,7 +5327,7 @@ fun WebMusicLoginDialog(
                                             isUserGesture: Boolean,
                                             resultMsg: Message,
                                         ): Boolean {
-                                            val child = WebView(ctx).apply {
+                                            val child = createLoginWebView(ctx).apply {
                                                 layoutParams = FrameLayout.LayoutParams(
                                                     ViewGroup.LayoutParams.MATCH_PARENT,
                                                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -5108,6 +5356,7 @@ fun WebMusicLoginDialog(
                                                         window.destroy()
                                                         hasPopup = container.childCount > 1
                                                         CookieManager.getInstance().flush()
+                                                        if (tv || tvCursorActive) focusWebCursor()
                                                     }
                                                 }
                                             }
@@ -5116,6 +5365,7 @@ fun WebMusicLoginDialog(
                                             val transport = resultMsg.obj as? WebView.WebViewTransport
                                             transport?.webView = child
                                             resultMsg.sendToTarget()
+                                            if (tv || tvCursorActive) child.requestFocus()
                                             return true
                                         }
                                     }
@@ -5133,10 +5383,35 @@ fun WebMusicLoginDialog(
                                 container
                             },
                         )
+                        if (tvCursorActive && webFocused) {
+                            val density = LocalDensity.current
+                            val c = cursor ?: with(density) { Offset(viewWidth.toPx() / 2f, viewHeight.toPx() * 0.48f) }
+                            LoginTvCursor(Modifier.offset { IntOffset(c.x.toInt(), c.y.toInt()) })
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+/** 电视网页登录弹窗里的遥控器虚拟指针（尖端在左上角） */
+@Composable
+private fun LoginTvCursor(modifier: Modifier) {
+    Canvas(modifier.size(26.dp)) {
+        val w = size.width
+        val path = Path().apply {
+            moveTo(0f, 0f)
+            lineTo(0f, w * 0.85f)
+            lineTo(w * 0.24f, w * 0.64f)
+            lineTo(w * 0.40f, w)
+            lineTo(w * 0.54f, w * 0.94f)
+            lineTo(w * 0.38f, w * 0.58f)
+            lineTo(w * 0.66f, w * 0.58f)
+            close()
+        }
+        drawPath(path, Color.White)
+        drawPath(path, Color.Black, style = Stroke(width = 1.6.dp.toPx()))
     }
 }
 

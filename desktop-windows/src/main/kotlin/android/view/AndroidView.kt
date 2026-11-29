@@ -13,6 +13,7 @@ open class View(val context: Context = android.content.GlobalDesktopApp) {
     val resources: Resources get() = context.resources
     open var keepScreenOn: Boolean = false
     var isFocusable: Boolean = true
+    var isFocusableInTouchMode: Boolean = true
     var tag: Any? = null
     var parent: ViewGroup? = null
     open var layoutParams: ViewGroup.LayoutParams? = ViewGroup.LayoutParams(

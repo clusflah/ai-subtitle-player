@@ -182,7 +182,7 @@ fun DiscoverModeSwitch(
  * 2. 若未登录任何流媒体，则尝试匹配本机曲库/播放历史；
  * 3. 若均无可用源，返回 false 交由调用方弹出选源/登录弹窗。
  */
-private fun trySmartPlayDiscoverMusic(
+internal fun trySmartPlayDiscoverMusic(
     context: android.content.Context,
     item: DiscoverItem,
     queueItems: List<DiscoverItem>,
@@ -261,6 +261,7 @@ fun MusicDiscoverTab(
     onOpenAiRecommend: (String) -> Unit = {},
     play: ((List<MediaEntry>, Int) -> Unit)? = null,
     onOpenMusicLibrary: () -> Unit = {},
+    onOpenSongRecognize: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -560,6 +561,14 @@ fun MusicDiscoverTab(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
+                                    if (onOpenSongRecognize != null) {
+                                        DiscoverQuickJumpButton(
+                                            icon = AppIcons.GraphicEq,
+                                            label = "听音识歌",
+                                            accent = true,
+                                            onClick = onOpenSongRecognize,
+                                        )
+                                    }
                                     DiscoverQuickJumpButton(
                                         icon = AppIcons.AutoAwesome,
                                         label = "AI 智能荐歌",

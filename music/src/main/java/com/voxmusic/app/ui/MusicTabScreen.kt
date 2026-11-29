@@ -223,6 +223,7 @@ fun MusicTabScreen(
     }
 
     var showSourceSettings by remember { mutableStateOf(false) }
+    var showSongRecognize by remember { mutableStateOf(false) }
     var loginWebService by remember { mutableStateOf<WebMusicService?>(null) }
     var editingSong by remember { mutableStateOf(false) }
     var musicSearchCovers by remember { mutableStateOf<Boolean?>(null) }
@@ -274,6 +275,7 @@ fun MusicTabScreen(
     }
 
     val anyOverlayOpen = showSourceSettings ||
+        showSongRecognize ||
         loginWebService != null ||
         editingSong ||
         musicSearchCovers != null ||
@@ -312,11 +314,17 @@ fun MusicTabScreen(
             externalHoldVisible = anyOverlayOpen,
             onBarsVisibleChange = onBarsVisibleChange,
             topTrailingContent = {
-                MusicSourcePill(
-                    service = activeService,
-                    loggedIn = activeService in loggedInServices,
-                    onClick = { showSourceSettings = true },
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    SongRecognizePillButton(onClick = { showSongRecognize = true })
+                    MusicSourcePill(
+                        service = activeService,
+                        loggedIn = activeService in loggedInServices,
+                        onClick = { showSourceSettings = true },
+                    )
+                }
             },
             discoverTabContent = {
                 MusicDiscoverTab(
@@ -327,6 +335,7 @@ fun MusicTabScreen(
                     onOpenDetail = onOpenDetail,
                     onOpenChart = onOpenChart,
                     onOpenAiRecommend = onOpenAiRecommend,
+                    onOpenSongRecognize = { showSongRecognize = true },
                 )
             },
             libraryTabContent = {
@@ -496,6 +505,19 @@ fun MusicTabScreen(
         )
     }
 
+    if (showSongRecognize) {
+        SongRecognitionSheet(
+            onDismiss = { showSongRecognize = false },
+            onPauseActivePlayback = {
+                if (player.isPlaying || player.playWhenReady) {
+                    player.pause()
+                }
+            },
+            onPlayRecognized = { item -> onSmartPlay(item, listOf(item), 0) },
+            onOpenDetail = { item -> onOpenDetail(item, listOf(item), 0) },
+        )
+    }
+
     when (activeDialog) {
         null -> {}
         MusicTabDialog.SPEED -> ChoiceDialog(
@@ -558,6 +580,27 @@ internal fun resolveSourceStatusDotColor(
         }
         null -> fallbackAccent
         else -> webBlue
+    }
+}
+
+@Composable
+private fun SongRecognizePillButton(onClick: () -> Unit) {
+    val tokens = playerSurfaceTokens(isAppDarkTheme())
+    Box(
+        modifier = Modifier
+            .size(30.dp)
+            .tvFocusRing(CircleShape, color = tokens.focusRing)
+            .clip(CircleShape)
+            .background(tokens.pillBg)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            AppIcons.GraphicEq,
+            contentDescription = "听音识歌",
+            tint = tokens.inkPrimary.copy(alpha = 0.88f),
+            modifier = Modifier.size(16.dp),
+        )
     }
 }
 

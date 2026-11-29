@@ -106,6 +106,7 @@ fun MusicDiscoverTab(
     onOpenDetail: (DiscoverItem, List<DiscoverItem>, Int) -> Unit,
     onOpenChart: (String) -> Unit,
     onOpenAiRecommend: (String) -> Unit,
+    onOpenSongRecognize: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
@@ -301,6 +302,13 @@ fun MusicDiscoverTab(
                 }
             }
             Spacer(Modifier.weight(1f))
+            if (onOpenSongRecognize != null) {
+                DiscoverQuickJumpButton(
+                    icon = AppIcons.GraphicEq,
+                    label = "识曲",
+                    onClick = onOpenSongRecognize,
+                )
+            }
             DiscoverQuickJumpButton(
                 icon = AppIcons.AutoAwesome,
                 label = "AI 荐歌",

@@ -927,6 +927,7 @@ open class Context {
         const val NOTIFICATION_SERVICE = "notification"
         const val DOWNLOAD_SERVICE = "download"
         const val CONNECTIVITY_SERVICE = "connectivity"
+        const val INPUT_METHOD_SERVICE = "input_method"
         const val RECEIVER_NOT_EXPORTED = 4
 
         private val prefsCache = ConcurrentHashMap<String, SharedPreferences>()

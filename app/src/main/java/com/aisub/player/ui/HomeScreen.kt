@@ -153,6 +153,7 @@ fun HomeScreen(
     var discoverSearching by remember { mutableStateOf(com.aisub.player.meta.DiscoverRepository.sessionSearchExpanded) }
     var query by rememberSaveable { mutableStateOf("") }
     var dialog by remember { mutableStateOf<HomeDialog?>(null) }
+    var showSongRecognize by remember { mutableStateOf(false) }
     var barVisible by remember { mutableStateOf(true) }
     var musicBarsVisible by remember { mutableStateOf(true) }
     LaunchedEffect(tab) {
@@ -284,6 +285,14 @@ fun HomeScreen(
                     ) {
                         if (isDiscover) {
                             val isMusicDiscover = discoverMode == com.aisub.player.meta.DiscoverMode.MUSIC
+                            if (isMusicDiscover) {
+                                LiquidGlassIconButton(
+                                    onClick = { showSongRecognize = true },
+                                    icon = AppIcons.GraphicEq,
+                                    contentDescription = "听音识歌",
+                                    size = 38.dp,
+                                )
+                            }
                             LiquidGlassIconButton(
                                 onClick = { nav.push(Screen.DiscoverAiRecommend(musicMode = isMusicDiscover)) },
                                 icon = AppIcons.AutoAwesome,
@@ -600,6 +609,7 @@ fun HomeScreen(
                     onBarsVisibleChange = { musicBarsVisible = it },
                     onRequestPermission = onRequestPermission,
                     onOpenAppSettings = openSettings,
+                    onOpenSongRecognize = { showSongRecognize = true },
                 )
                 Tab.DISCOVER -> if (discoverMode == com.aisub.player.meta.DiscoverMode.MUSIC) {
                     MusicDiscoverTab(
@@ -621,6 +631,7 @@ fun HomeScreen(
                         },
                         onOpenMusicLibrary = { selectTab(Tab.MUSIC) },
                         onOpenAiRecommend = { prompt -> nav.push(Screen.DiscoverAiRecommend(prompt, musicMode = true)) },
+                        onOpenSongRecognize = { showSongRecognize = true },
                     )
                 } else {
                     DiscoverTab(
@@ -701,6 +712,33 @@ fun HomeScreen(
         }
       }
     }
+    }
+
+    if (showSongRecognize) {
+        SongRecognitionSheet(
+            onDismiss = { showSongRecognize = false },
+            onPauseActivePlayback = {
+                val p = main.playerFlow.value
+                if (p.isPlaying || p.playWhenReady) p.pause()
+            },
+            onPlayRecognized = { item ->
+                val played = trySmartPlayDiscoverMusic(
+                    context = context,
+                    item = item,
+                    queueItems = listOf(item),
+                    queueIndex = 0,
+                    localAudios = state.audios,
+                    historyEntries = state.history.map { it.entry },
+                    onPlayEntries = { list, i -> main.play(list, i); selectTab(Tab.MUSIC) },
+                )
+                if (!played) {
+                    nav.push(Screen.DiscoverDetail(item, listOf(item), 0))
+                }
+            },
+            onOpenDetail = { item ->
+                nav.push(Screen.DiscoverDetail(item, listOf(item), 0))
+            },
+        )
     }
 
     when (val d = dialog) {

@@ -299,12 +299,27 @@ class ExifInterface(inputStream: InputStream) {
     }
 }
 
-class AudioFormat {
+class MediaRecorder {
+    object AudioSource {
+        const val DEFAULT = 0
+        const val MIC = 1
+        const val VOICE_RECOGNITION = 6
+    }
+}
+
+class AudioFormat(
+    val sampleRate: Int = 16_000,
+    val encoding: Int = ENCODING_PCM_16BIT,
+    val channelMask: Int = CHANNEL_IN_MONO,
+) {
     class Builder {
-        fun setEncoding(encoding: Int): Builder = this
-        fun setSampleRate(sampleRate: Int): Builder = this
-        fun setChannelMask(channelMask: Int): Builder = this
-        fun build(): AudioFormat = AudioFormat()
+        private var sampleRate = 16_000
+        private var encoding = ENCODING_PCM_16BIT
+        private var channelMask = CHANNEL_IN_MONO
+        fun setEncoding(encoding: Int): Builder = apply { this.encoding = encoding }
+        fun setSampleRate(sampleRate: Int): Builder = apply { this.sampleRate = sampleRate }
+        fun setChannelMask(channelMask: Int): Builder = apply { this.channelMask = channelMask }
+        fun build(): AudioFormat = AudioFormat(sampleRate, encoding, channelMask)
     }
 
     companion object {
@@ -324,25 +339,79 @@ class AudioPlaybackCaptureConfiguration private constructor() {
     }
 }
 
-class AudioRecord {
-    val state: Int = STATE_INITIALIZED
+class AudioRecord private constructor(
+    private val line: javax.sound.sampled.TargetDataLine?,
+    val state: Int,
+) {
+    private var byteBuf = ByteArray(0)
 
-    fun startRecording() {}
-    fun stop() {}
-    fun release() {}
-    fun read(audioData: ShortArray, offsetInShorts: Int, sizeInShorts: Int): Int = -1
+    fun startRecording() {
+        runCatching { line?.start() }
+    }
+
+    fun stop() {
+        runCatching { line?.stop() }
+    }
+
+    fun release() {
+        runCatching { line?.stop() }
+        runCatching { line?.close() }
+    }
+
+    fun read(audioData: ShortArray, offsetInShorts: Int, sizeInShorts: Int): Int {
+        val l = line ?: return -1
+        if (sizeInShorts <= 0) return 0
+        val needBytes = sizeInShorts * 2
+        if (byteBuf.size < needBytes) byteBuf = ByteArray(needBytes)
+        val bytesRead = runCatching { l.read(byteBuf, 0, needBytes) }.getOrDefault(-1)
+        if (bytesRead <= 0) return bytesRead
+        val shortsRead = bytesRead / 2
+        for (i in 0 until shortsRead) {
+            val lo = byteBuf[i * 2].toInt() and 0xFF
+            val hi = byteBuf[i * 2 + 1].toInt()
+            audioData[offsetInShorts + i] = ((hi shl 8) or lo).toShort()
+        }
+        return shortsRead
+    }
 
     class Builder {
-        fun setAudioFormat(format: AudioFormat): Builder = this
-        fun setBufferSizeInBytes(bufferSizeInBytes: Int): Builder = this
-        fun setAudioPlaybackCaptureConfig(config: AudioPlaybackCaptureConfiguration): Builder = this
-        fun build(): AudioRecord = AudioRecord()
+        private var audioSource: Int = -1
+        private var format: AudioFormat = AudioFormat()
+        private var bufferSizeInBytes: Int = 8192
+        private var isPlaybackCapture: Boolean = false
+
+        fun setAudioSource(source: Int): Builder = apply { audioSource = source }
+        fun setAudioFormat(format: AudioFormat): Builder = apply { this.format = format }
+        fun setBufferSizeInBytes(bufferSizeInBytes: Int): Builder = apply { this.bufferSizeInBytes = bufferSizeInBytes }
+        fun setAudioPlaybackCaptureConfig(config: AudioPlaybackCaptureConfiguration): Builder = apply { isPlaybackCapture = true }
+
+        fun build(): AudioRecord {
+            if (isPlaybackCapture || audioSource < 0) {
+                return AudioRecord(null, STATE_UNINITIALIZED)
+            }
+            val jFmt = javax.sound.sampled.AudioFormat(
+                format.sampleRate.toFloat(),
+                16,
+                1,
+                true,
+                false,
+            )
+            val info = javax.sound.sampled.DataLine.Info(javax.sound.sampled.TargetDataLine::class.java, jFmt)
+            val line = runCatching {
+                val tdl = AudioSystem.getLine(info) as javax.sound.sampled.TargetDataLine
+                tdl.open(jFmt, bufferSizeInBytes.coerceAtLeast(4096))
+                tdl
+            }.getOrNull()
+            return if (line != null) AudioRecord(line, STATE_INITIALIZED) else AudioRecord(null, STATE_UNINITIALIZED)
+        }
     }
 
     companion object {
+        const val STATE_UNINITIALIZED = 0
         const val STATE_INITIALIZED = 1
         @JvmStatic
-        fun getMinBufferSize(sampleRateInHz: Int, channelConfig: Int, audioFormat: Int): Int = 4096
+        fun getMinBufferSize(sampleRateInHz: Int, channelConfig: Int, audioFormat: Int): Int =
+            (sampleRateInHz / 4).coerceAtLeast(4096)
     }
 }
 
