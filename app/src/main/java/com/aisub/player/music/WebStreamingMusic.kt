@@ -1869,6 +1869,17 @@ object WebStreamingMusic {
                 WebViewCompat.addDocumentStartJavaScript(this, DOCUMENT_START_SCRIPT, setOf("*"))
             }
             webViewClient = object : WebViewClient() {
+                override fun onReceivedHttpAuthRequest(
+                    view: WebView,
+                    handler: android.webkit.HttpAuthHandler,
+                    host: String?,
+                    realm: String?,
+                ) {
+                    if (!com.aisub.player.net.AppProxy.handleWebViewHttpAuth(handler, host)) {
+                        super.onReceivedHttpAuthRequest(view, handler, host, realm)
+                    }
+                }
+
                 override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                     val url = request.url?.toString().orEmpty()
                     if (shouldBlockHeadlessResource(service, url)) {
@@ -5338,6 +5349,17 @@ fun WebMusicLoginDialog(
                                         WebViewCompat.addDocumentStartJavaScript(this, WebStreamingMusic.DOCUMENT_START_SCRIPT, setOf("*"))
                                     }
                                     webViewClient = object : WebViewClient() {
+                                        override fun onReceivedHttpAuthRequest(
+                                            view: WebView,
+                                            handler: android.webkit.HttpAuthHandler,
+                                            host: String?,
+                                            realm: String?,
+                                        ) {
+                                            if (!com.aisub.player.net.AppProxy.handleWebViewHttpAuth(handler, host)) {
+                                                super.onReceivedHttpAuthRequest(view, handler, host, realm)
+                                            }
+                                        }
+
                                         override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
                                             super.onPageStarted(view, url, favicon)
                                             if (url != null && SpotifyAppRemoteBridge.isCallbackUri(Uri.parse(url))) {
@@ -5396,6 +5418,17 @@ fun WebMusicLoginDialog(
                                                     WebViewCompat.addDocumentStartJavaScript(this, WebStreamingMusic.DOCUMENT_START_SCRIPT, setOf("*"))
                                                 }
                                                 webViewClient = object : WebViewClient() {
+                                                    override fun onReceivedHttpAuthRequest(
+                                                        v: WebView,
+                                                        handler: android.webkit.HttpAuthHandler,
+                                                        host: String?,
+                                                        realm: String?,
+                                                    ) {
+                                                        if (!com.aisub.player.net.AppProxy.handleWebViewHttpAuth(handler, host)) {
+                                                            super.onReceivedHttpAuthRequest(v, handler, host, realm)
+                                                        }
+                                                    }
+
                                                     override fun shouldOverrideUrlLoading(v: WebView, req: WebResourceRequest): Boolean {
                                                         if (SpotifyAppRemoteBridge.isCallbackUri(req.url)) {
                                                             handlePkceCallbackUri(req.url)

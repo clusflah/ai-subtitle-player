@@ -107,6 +107,8 @@ data class AppSettings(
     val proxyType: ProxyType = ProxyType.OFF,
     val proxyHost: String = "",
     val proxyPort: Int = 7890,
+    val proxyUsername: String = "",
+    val proxyPassword: String = "",
     val proxyBypassCn: Boolean = true,
     val musicDiscoverSource: MusicDiscoverSource = MusicDiscoverSource.AUTO,
     val appBackground: AppBackground = AppBackground.AURORA_GRAY_WHITE_GRADIENT,
@@ -272,6 +274,8 @@ class SettingsRepository(context: Context) {
             proxyType = runCatching { ProxyType.valueOf(prefs.getString("proxyType", d.proxyType.name)!!) }.getOrDefault(d.proxyType),
             proxyHost = prefs.getString("proxyHost", d.proxyHost)!!,
             proxyPort = prefs.getInt("proxyPort", d.proxyPort),
+            proxyUsername = prefs.getString("proxyUsername", d.proxyUsername)!!,
+            proxyPassword = prefs.getString("proxyPassword", d.proxyPassword)!!,
             proxyBypassCn = prefs.getBoolean("proxyBypassCn", d.proxyBypassCn),
             musicDiscoverSource = MusicDiscoverSource.fromStored(prefs.getString("musicDiscoverSource", null), d.musicDiscoverSource),
             appBackground = prefs.getString("appBackground", null)?.let { raw ->
@@ -297,6 +301,8 @@ class SettingsRepository(context: Context) {
             .putString("proxyType", s.proxyType.name)
             .putString("proxyHost", s.proxyHost)
             .putInt("proxyPort", s.proxyPort)
+            .putString("proxyUsername", s.proxyUsername)
+            .putString("proxyPassword", s.proxyPassword)
             .putBoolean("proxyBypassCn", s.proxyBypassCn)
             .putString("musicDiscoverSource", s.musicDiscoverSource.name)
             .putString("appBackground", s.appBackground.name)

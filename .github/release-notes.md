@@ -1,4 +1,11 @@
-## 本版更新（2.10.46）
+## 本版更新（2.10.47）
+
+- **网络代理新增「HTTPS 代理（TLS 加密）」与用户名/密码鉴权支持（Android / TV / Windows）**：
+  - 代理类型新增 **`HTTPS`** 选项：通过本地回环 TLS 桥接（`HttpsProxyBridge`）与公网 HTTPS 代理服务器（如 Nginx `stream` 四层 TLS 转发 Clash 端口）建立加密隧道并校验证书链与域名，完整兼容 OkHttp、`HttpURLConnection`、内置 WebView 与 Telegram TDLib；
+  - 代理设置新增可选 **用户名 / 密码** 鉴权（支持 HTTP / HTTPS 代理 `407 Proxy Authentication Required` Basic 认证、SOCKS5 认证、内置 WebView 自动响应代理 407 鉴权及 Telegram TDLib 代理凭据）；
+  - 「测试连接」新增 HTTPS/TLS 握手与证书域名预检，针对证书不匹配、407 鉴权错误及 Nginx 七层反代 `CONNECT: 400` 给出明确诊断提示。
+
+## 2.10.46 更新
 
 - **新增「听音识歌」功能（Android / TV / Windows）**：
   - 内置纯 Kotlin 声纹提取引擎与渐进识曲管线，无需配置 API Key 即可开箱使用；在「音乐」页顶栏、「发现 → 音乐」顶栏与搜索面板一键打开听音识歌；

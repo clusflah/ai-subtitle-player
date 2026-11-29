@@ -816,7 +816,11 @@ fun SettingsScreen(vm: MainViewModel, onBack: () -> Unit) {
             CollapsibleCard(
                 "网络代理",
                 if (s.proxyType == ProxyType.OFF || s.proxyHost.isBlank()) "不使用"
-                else "${s.proxyType.label} · ${s.proxyHost}:${s.proxyPort}" + if (s.proxyBypassCn) " · 国内直连" else "",
+                else buildString {
+                    append("${s.proxyType.label} · ${s.proxyHost}:${s.proxyPort}")
+                    if (s.proxyUsername.isNotBlank() || s.proxyPassword.isNotEmpty()) append(" · 已设鉴权")
+                    if (s.proxyBypassCn) append(" · 国内直连")
+                },
             ) {
                 ProxySettings(s) { s = it }
             }
@@ -874,6 +878,7 @@ private fun ProxySettings(s: AppSettings, onChange: (AppSettings) -> Unit) {
                 subtitle = when (type) {
                     ProxyType.OFF -> "直接连接"
                     ProxyType.HTTP -> "HTTP 代理（Clash、v2rayN 等的 HTTP / 混合端口）"
+                    ProxyType.HTTPS -> "HTTPS 代理（TLS 加密，适合公网 Nginx stream 等转发）"
                     ProxyType.SOCKS -> "SOCKS5 代理"
                 },
                 leading = { RadioButton(selected = s.proxyType == type, onClick = { onChange(s.copy(proxyType = type)) }) },
@@ -882,12 +887,20 @@ private fun ProxySettings(s: AppSettings, onChange: (AppSettings) -> Unit) {
         }
         AnimatedVisibility(s.proxyType != ProxyType.OFF) {
             ConfigBlock {
-                ConfigField(s.proxyHost, { onChange(s.copy(proxyHost = it.trim())) }, "代理地址", "例如 192.168.1.10")
+                ConfigField(s.proxyHost, { onChange(s.copy(proxyHost = it.trim())) }, "代理主机 / 域名", "例如 192.168.1.10 或 proxy.example.com")
                 ConfigField(
                     if (s.proxyPort > 0) s.proxyPort.toString() else "",
                     { v -> onChange(s.copy(proxyPort = v.filter(Char::isDigit).take(5).toIntOrNull() ?: 0)) },
                     "端口", "例如 7890",
                 )
+                ConfigField(s.proxyUsername, { onChange(s.copy(proxyUsername = it.trim())) }, "用户名（可选）", "代理开启认证时填写")
+                ConfigField(s.proxyPassword, { onChange(s.copy(proxyPassword = it)) }, "密码（可选）", "代理开启认证时填写", secret = true)
+                if (s.proxyType == ProxyType.HTTPS) {
+                    Text(
+                        "HTTPS 代理通过 TLS 连接代理服务器，请填写与证书匹配的域名；若用 Nginx 转发 Clash，请使用 stream 四层转发",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 ListRow(
                     title = "中国大陆 IP 与国内网站直连",
                     subtitle = "开启后，.cn 域名、中国大陆 IP 及豆瓣、B站、火山、阿里、115 等国内服务不走代理，访问更快更稳",
@@ -901,7 +914,9 @@ private fun ProxySettings(s: AppSettings, onChange: (AppSettings) -> Unit) {
                 TestRow(testing, testResult) {
                     testing = true
                     scope.launch {
-                        testResult = withContext(Dispatchers.IO) { com.aisub.player.net.AppProxy.test(s.proxyType, s.proxyHost, s.proxyPort) }
+                        testResult = withContext(Dispatchers.IO) {
+                            com.aisub.player.net.AppProxy.test(s.proxyType, s.proxyHost, s.proxyPort, s.proxyUsername, s.proxyPassword)
+                        }
                         testing = false
                     }
                 }

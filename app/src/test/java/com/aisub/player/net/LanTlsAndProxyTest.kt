@@ -43,6 +43,7 @@ class LanTlsAndProxyTest {
         val ctx = RuntimeEnvironment.getApplication()
         AppProxy.apply(ctx, ProxyType.OFF, "", 0, bypassCn = true)
         AppProxy.systemSelectorForTest = null
+        AppProxy.httpsProxySslForTest = null
         Endpoints.clearForTest()
         MediaProxy.clearRecentErrorsForTest()
     }
@@ -52,6 +53,7 @@ class LanTlsAndProxyTest {
         val ctx = RuntimeEnvironment.getApplication()
         AppProxy.apply(ctx, ProxyType.OFF, "", 0, bypassCn = true)
         AppProxy.systemSelectorForTest = null
+        AppProxy.httpsProxySslForTest = null
         Endpoints.clearForTest()
         MediaProxy.clearRecentErrorsForTest()
         servers.forEach { runCatching { it.shutdown() } }
@@ -206,5 +208,82 @@ class LanTlsAndProxyTest {
 
         MediaProxy.clearUpstreamError("deadbeef01", target)
         assertEquals(null, MediaProxy.findRecentUpstreamError(proxyUrl))
+    }
+
+    @Test
+    fun httpsProxyApplyUsesLocalTlsBridgeAndAuthenticatesWith407() {
+        val ctx = RuntimeEnvironment.getApplication()
+        val ca = HeldCertificate.Builder()
+            .certificateAuthority(0)
+            .commonName("App Proxy CA")
+            .build()
+        val serverCert = HeldCertificate.Builder()
+            .signedBy(ca)
+            .commonName("127.0.0.1")
+            .addSubjectAlternativeName("127.0.0.1")
+            .build()
+        val serverHold = HandshakeCertificates.Builder()
+            .heldCertificate(serverCert, ca.certificate)
+            .build()
+        val clientTrust = HandshakeCertificates.Builder()
+            .addTrustedCertificate(ca.certificate)
+            .build()
+
+        val mockProxy = MockWebServer().apply {
+            useHttps(serverHold.sslSocketFactory(), false)
+            enqueue(
+                MockResponse()
+                    .setResponseCode(407)
+                    .addHeader("Proxy-Authenticate", "Basic realm=\"Clash\"")
+                    .setBody("auth required"),
+            )
+            enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody("ok-via-https-proxy"),
+            )
+            start(InetAddress.getByName("127.0.0.1"), 0)
+        }
+        servers += mockProxy
+
+        AppProxy.httpsProxySslForTest = clientTrust.sslSocketFactory() to okhttp3.internal.tls.OkHostnameVerifier
+        AppProxy.apply(
+            ctx,
+            ProxyType.HTTPS,
+            "127.0.0.1",
+            mockProxy.port,
+            bypassCn = true,
+            username = "clashUser",
+            password = "clashPass",
+        )
+        val endpoint = AppProxy.effectiveProxyEndpoint()
+        assertNotNull(endpoint)
+        assertEquals(ProxyType.HTTP, endpoint?.first)
+        assertEquals("127.0.0.1", endpoint?.second)
+        assertEquals("clashUser" to "clashPass", AppProxy.currentProxyCredentials())
+
+        // 国内站点依然直连绕过；海外站点走本地 TLS 桥接代理
+        assertEquals(listOf(Proxy.NO_PROXY), AppProxy.selector.select(URI("https://www.bilibili.com/")))
+        val selected = AppProxy.selector.select(URI("http://example.org/test"))
+        assertEquals(Proxy.Type.HTTP, selected.first().type())
+
+        val client = AppProxy.builder().build()
+        client.newCall(Request.Builder().url("http://example.org/test").build()).execute().use { resp ->
+            assertEquals(200, resp.code)
+            assertEquals("ok-via-https-proxy", resp.body?.string())
+        }
+
+        val req1 = mockProxy.takeRequest()
+        val req2 = mockProxy.takeRequest()
+        assertEquals(null, req1.getHeader("Proxy-Authorization"))
+        assertEquals(
+            okhttp3.Credentials.basic("clashUser", "clashPass", Charsets.UTF_8),
+            req2.getHeader("Proxy-Authorization"),
+        )
+
+        // 关闭代理后清理本地桥接和凭据
+        AppProxy.apply(ctx, ProxyType.OFF, "", 0, bypassCn = true)
+        assertEquals(null, AppProxy.effectiveProxyEndpoint())
+        assertEquals(null, AppProxy.currentProxyCredentials())
     }
 }

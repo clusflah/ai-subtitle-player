@@ -654,9 +654,19 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
         if (prev.proxyType != updated.proxyType ||
             prev.proxyHost != updated.proxyHost ||
             prev.proxyPort != updated.proxyPort ||
+            prev.proxyUsername != updated.proxyUsername ||
+            prev.proxyPassword != updated.proxyPassword ||
             prev.proxyBypassCn != updated.proxyBypassCn
         ) {
-            AppProxy.apply(getApplication(), updated.proxyType, updated.proxyHost, updated.proxyPort, updated.proxyBypassCn)
+            AppProxy.apply(
+                getApplication(),
+                updated.proxyType,
+                updated.proxyHost,
+                updated.proxyPort,
+                updated.proxyBypassCn,
+                updated.proxyUsername,
+                updated.proxyPassword,
+            )
         }
     }
 

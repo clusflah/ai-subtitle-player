@@ -211,11 +211,19 @@ object Telegram {
             runCatching {
                 val s = com.aisub.player.SettingsRepository(app).load()
                 if (s.proxyType != com.aisub.player.net.ProxyType.OFF && s.proxyHost.isNotBlank() && s.proxyPort in 1..65535) {
-                    val tdType: TdApi.ProxyType = when (s.proxyType) {
-                        com.aisub.player.net.ProxyType.SOCKS -> TdApi.ProxyTypeSocks5("", "")
-                        else -> TdApi.ProxyTypeHttp("", "", false)
+                    val effective = com.aisub.player.net.AppProxy.effectiveProxyEndpoint()
+                    val (type, host, port) = if (s.proxyType == com.aisub.player.net.ProxyType.HTTPS && effective != null) {
+                        effective
+                    } else {
+                        Triple(s.proxyType, s.proxyHost.trim(), s.proxyPort)
                     }
-                    val proxy = TdApi.Proxy(s.proxyHost.trim(), s.proxyPort, tdType)
+                    val user = s.proxyUsername.trim()
+                    val pass = s.proxyPassword
+                    val tdType: TdApi.ProxyType = when (type) {
+                        com.aisub.player.net.ProxyType.SOCKS -> TdApi.ProxyTypeSocks5(user, pass)
+                        else -> TdApi.ProxyTypeHttp(user, pass, false)
+                    }
+                    val proxy = TdApi.Proxy(host, port, tdType)
                     created.send(TdApi.AddProxy(proxy, true, "")) {}
                 } else {
                     created.send(TdApi.DisableProxy()) {}

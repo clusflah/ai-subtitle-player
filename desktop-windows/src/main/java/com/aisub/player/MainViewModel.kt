@@ -1222,8 +1222,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (old.autoDolbyMpv != loaded.autoDolbyMpv) {
             (exoPlayer as? com.aisub.player.desktop.DesktopExoPlayer)?.autoDolbyProtection = dolbyProtect
         }
-        if (old.proxyType != loaded.proxyType || old.proxyHost != loaded.proxyHost || old.proxyPort != loaded.proxyPort || old.proxyBypassCn != loaded.proxyBypassCn) {
-            com.aisub.player.net.AppProxy.apply(getApplication(), loaded.proxyType, loaded.proxyHost, loaded.proxyPort, loaded.proxyBypassCn)
+        if (old.proxyType != loaded.proxyType || old.proxyHost != loaded.proxyHost || old.proxyPort != loaded.proxyPort ||
+            old.proxyUsername != loaded.proxyUsername || old.proxyPassword != loaded.proxyPassword || old.proxyBypassCn != loaded.proxyBypassCn
+        ) {
+            com.aisub.player.net.AppProxy.apply(
+                getApplication(),
+                loaded.proxyType,
+                loaded.proxyHost,
+                loaded.proxyPort,
+                loaded.proxyBypassCn,
+                loaded.proxyUsername,
+                loaded.proxyPassword,
+            )
         }
     }
 
@@ -1246,8 +1256,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             ttsReader.reset()
         }
         if (s.ttsEnabled) ttsReader.start() else ttsReader.stop()
-        if (old.proxyType != s.proxyType || old.proxyHost != s.proxyHost || old.proxyPort != s.proxyPort || old.proxyBypassCn != s.proxyBypassCn) {
-            com.aisub.player.net.AppProxy.apply(getApplication(), s.proxyType, s.proxyHost, s.proxyPort, s.proxyBypassCn)
+        if (old.proxyType != s.proxyType || old.proxyHost != s.proxyHost || old.proxyPort != s.proxyPort ||
+            old.proxyUsername != s.proxyUsername || old.proxyPassword != s.proxyPassword || old.proxyBypassCn != s.proxyBypassCn
+        ) {
+            com.aisub.player.net.AppProxy.apply(
+                getApplication(),
+                s.proxyType,
+                s.proxyHost,
+                s.proxyPort,
+                s.proxyBypassCn,
+                s.proxyUsername,
+                s.proxyPassword,
+            )
         }
         if (old.preferredAudioLanguages != s.preferredAudioLanguages || old.preferredSubtitleLanguages != s.preferredSubtitleLanguages) {
             extras.applyTrackDefaults()

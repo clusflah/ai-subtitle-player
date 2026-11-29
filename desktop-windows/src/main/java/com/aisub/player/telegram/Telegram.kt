@@ -222,9 +222,15 @@ object Telegram {
     private fun syncProxyToTdlib(cl: Client) {
         runCatching {
             val s = com.aisub.player.SettingsRepository(app).load()
+            val hasAppProxy = s.proxyType != com.aisub.player.net.ProxyType.OFF && s.proxyHost.isNotBlank() && s.proxyPort in 1..65535
             val resolved: Triple<com.aisub.player.net.ProxyType, String, Int>? =
-                if (s.proxyType != com.aisub.player.net.ProxyType.OFF && s.proxyHost.isNotBlank() && s.proxyPort in 1..65535) {
-                    Triple(s.proxyType, s.proxyHost.trim(), s.proxyPort)
+                if (hasAppProxy) {
+                    val effective = com.aisub.player.net.AppProxy.effectiveProxyEndpoint()
+                    if (s.proxyType == com.aisub.player.net.ProxyType.HTTPS && effective != null) {
+                        effective
+                    } else {
+                        Triple(s.proxyType, s.proxyHost.trim(), s.proxyPort)
+                    }
                 } else {
                     com.aisub.player.desktop.DesktopTdlibLoader.detectWindowsSystemProxy()
                 }
@@ -232,9 +238,11 @@ object Telegram {
                 cl.send(TdApi.DisableProxy()) {}
             } else {
                 val (type, host, port) = resolved
+                val user = if (hasAppProxy) s.proxyUsername.trim() else ""
+                val pass = if (hasAppProxy) s.proxyPassword else ""
                 val tdType: TdApi.ProxyType = when (type) {
-                    com.aisub.player.net.ProxyType.SOCKS -> TdApi.ProxyTypeSocks5("", "")
-                    else -> TdApi.ProxyTypeHttp("", "", false)
+                    com.aisub.player.net.ProxyType.SOCKS -> TdApi.ProxyTypeSocks5(user, pass)
+                    else -> TdApi.ProxyTypeHttp(user, pass, false)
                 }
                 val proxy = TdApi.Proxy(host, port, tdType)
                 cl.send(TdApi.AddProxy(proxy, true, "")) {}

@@ -9,7 +9,15 @@ class VoxMusicApp : Application() {
         instance = this
         AppProxy.install(this)
         val settings = SettingsRepository(this).load()
-        AppProxy.apply(this, settings.proxyType, settings.proxyHost, settings.proxyPort, settings.proxyBypassCn)
+        AppProxy.apply(
+            this,
+            settings.proxyType,
+            settings.proxyHost,
+            settings.proxyPort,
+            settings.proxyBypassCn,
+            settings.proxyUsername,
+            settings.proxyPassword,
+        )
     }
 
     companion object {

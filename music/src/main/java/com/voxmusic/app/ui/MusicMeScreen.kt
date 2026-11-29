@@ -62,6 +62,8 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -491,6 +493,9 @@ fun MusicSettingsScreen(
 
     var proxyHost by remember(settings.proxyHost) { mutableStateOf(settings.proxyHost) }
     var proxyPort by remember(settings.proxyPort) { mutableStateOf(settings.proxyPort.toString()) }
+    var proxyUsername by remember(settings.proxyUsername) { mutableStateOf(settings.proxyUsername) }
+    var proxyPassword by remember(settings.proxyPassword) { mutableStateOf(settings.proxyPassword) }
+    var proxyPasswordVisible by remember { mutableStateOf(false) }
     var proxyTesting by remember { mutableStateOf(false) }
     var proxyTestResult by remember { mutableStateOf<String?>(null) }
 
@@ -707,7 +712,7 @@ fun MusicSettingsScreen(
                                     proxyHost = it.trim()
                                     vm.updateSettings(settings.copy(proxyHost = proxyHost))
                                 },
-                                label = { Text("代理主机 IP") },
+                                label = { Text("代理主机 / 域名") },
                                 singleLine = true,
                                 modifier = Modifier.weight(1.8f),
                             )
@@ -724,6 +729,43 @@ fun MusicSettingsScreen(
                                 modifier = Modifier.weight(1f),
                             )
                         }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = proxyUsername,
+                                onValueChange = {
+                                    proxyUsername = it.trim()
+                                    vm.updateSettings(settings.copy(proxyUsername = proxyUsername))
+                                },
+                                label = { Text("用户名（可选）") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                            OutlinedTextField(
+                                value = proxyPassword,
+                                onValueChange = {
+                                    proxyPassword = it
+                                    vm.updateSettings(settings.copy(proxyPassword = proxyPassword))
+                                },
+                                label = { Text("密码（可选）") },
+                                singleLine = true,
+                                visualTransformation = if (proxyPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                                trailingIcon = {
+                                    if (proxyPassword.isNotEmpty()) {
+                                        TextButton(onClick = { proxyPasswordVisible = !proxyPasswordVisible }) {
+                                            Text(if (proxyPasswordVisible) "隐藏" else "显示", fontSize = 11.5.sp)
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        if (settings.proxyType == ProxyType.HTTPS) {
+                            Text(
+                                "HTTPS 代理通过 TLS 连接代理服务器，请填写与证书匹配的域名；如用 Nginx 转发 Clash，请使用 stream 四层转发",
+                                fontSize = 11.5.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                         SettingsSwitchRow(
                             title = "国内地址直连绕过",
                             subtitle = "大陆网站与局域网地址不走代理",
@@ -738,7 +780,13 @@ fun MusicSettingsScreen(
                                     proxyTestResult = null
                                     scope.launch {
                                         val res = withContext(Dispatchers.IO) {
-                                            AppProxy.test(settings.proxyType, proxyHost, proxyPort.toIntOrNull() ?: settings.proxyPort)
+                                            AppProxy.test(
+                                                settings.proxyType,
+                                                proxyHost,
+                                                proxyPort.toIntOrNull() ?: settings.proxyPort,
+                                                proxyUsername,
+                                                proxyPassword,
+                                            )
                                         }
                                         proxyTestResult = res
                                         proxyTesting = false

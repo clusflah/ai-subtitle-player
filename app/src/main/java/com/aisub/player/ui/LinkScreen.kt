@@ -346,6 +346,17 @@ private fun WebLoginDialog(site: LoginSite, onDismiss: () -> Unit, onDone: (List
                             settings.userAgentString = settings.userAgentString.replace("; wv", "")
                             android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                             webViewClient = object : android.webkit.WebViewClient() {
+                                override fun onReceivedHttpAuthRequest(
+                                    view: android.webkit.WebView?,
+                                    handler: android.webkit.HttpAuthHandler,
+                                    host: String?,
+                                    realm: String?,
+                                ) {
+                                    if (!com.aisub.player.net.AppProxy.handleWebViewHttpAuth(handler, host)) {
+                                        super.onReceivedHttpAuthRequest(view, handler, host, realm)
+                                    }
+                                }
+
                                 override fun onPageStarted(view: android.webkit.WebView?, url: String?, favicon: android.graphics.Bitmap?) { loading = true }
                                 override fun onPageFinished(view: android.webkit.WebView?, url: String?) { loading = false }
                             }

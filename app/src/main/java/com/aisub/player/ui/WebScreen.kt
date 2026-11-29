@@ -672,6 +672,17 @@ fun WebScreen(
                 true
             } else false
             webViewClient = object : WebViewClient() {
+                override fun onReceivedHttpAuthRequest(
+                    view: WebView,
+                    handler: android.webkit.HttpAuthHandler,
+                    host: String?,
+                    realm: String?,
+                ) {
+                    if (!com.aisub.player.net.AppProxy.handleWebViewHttpAuth(handler, host)) {
+                        super.onReceivedHttpAuthRequest(view, handler, host, realm)
+                    }
+                }
+
                 private fun handleOverride(view: WebView, rawUrl: String, isMainFrame: Boolean, isRedirect: Boolean): Boolean {
                     val scheme = Uri.parse(rawUrl).scheme?.lowercase()
                     if (scheme == "magnet") {
@@ -845,6 +856,17 @@ fun WebScreen(
                         return true
                     }
                     temp.webViewClient = object : WebViewClient() {
+                        override fun onReceivedHttpAuthRequest(
+                            v: WebView,
+                            handler: android.webkit.HttpAuthHandler,
+                            host: String?,
+                            realm: String?,
+                        ) {
+                            if (!com.aisub.player.net.AppProxy.handleWebViewHttpAuth(handler, host)) {
+                                super.onReceivedHttpAuthRequest(v, handler, host, realm)
+                            }
+                        }
+
                         @androidx.annotation.RequiresApi(android.os.Build.VERSION_CODES.N)
                         override fun shouldOverrideUrlLoading(v: WebView, request: WebResourceRequest): Boolean =
                             decide(request.url.toString())
