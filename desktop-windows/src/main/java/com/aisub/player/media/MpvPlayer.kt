@@ -33,6 +33,10 @@ class MpvPlayer(
         engine.setEmbeddedSubtitlesSuppressed(suppressed)
     }
 
+    fun setSubtitleDelayMs(delayMs: Long) {
+        engine.setSubtitleDelayMs(delayMs)
+    }
+
     val detectedDolbyProfile: Int?
         get() = engine.detectedDolbyProfile
 

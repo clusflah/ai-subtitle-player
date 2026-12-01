@@ -189,6 +189,10 @@ class MediaPlayer(libVLC: LibVLC) {
         engine.setEmbeddedSubtitlesSuppressed(suppressed)
     }
 
+    fun setSubtitleDelayMs(delayMs: Long) {
+        engine.setSubtitleDelayMs(delayMs)
+    }
+
     fun play() {
         val m = media ?: return
         lastError = null

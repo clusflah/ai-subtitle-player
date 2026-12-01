@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogWindow
 import androidx.compose.ui.window.Window
+import androidx.compose.ui.window.WindowPlacement
 import androidx.compose.ui.window.WindowPosition
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberDialogState
@@ -134,6 +135,46 @@ object DesktopGlobalSubtitles {
     var clickThrough by mutableStateOf(false)
     var onToggle: () -> Unit = {}
     var onDisableClickThrough: () -> Unit = {}
+}
+
+/** 桌面主窗口全屏状态控制：切入全屏时记住切入前的窗口状态（普通/最大化），退出时原样恢复 */
+object DesktopWindowController {
+    private var fullscreenState by mutableStateOf(false)
+    val isFullscreen: Boolean get() = fullscreenState
+    internal var onSetFullscreen: ((Boolean) -> Unit)? = null
+
+    internal fun syncFullscreen(enabled: Boolean) {
+        fullscreenState = enabled
+    }
+
+    fun setFullscreen(enabled: Boolean) {
+        onSetFullscreen?.invoke(enabled) ?: run { fullscreenState = enabled }
+    }
+
+    fun toggleFullscreen(): Boolean {
+        val target = !fullscreenState
+        setFullscreen(target)
+        return target
+    }
+
+    internal fun computePlacementTransition(
+        current: WindowPlacement,
+        savedBeforeFullscreen: WindowPlacement,
+        enterFullscreen: Boolean,
+    ): Pair<WindowPlacement, WindowPlacement> {
+        val safeSaved = if (savedBeforeFullscreen == WindowPlacement.Fullscreen) {
+            WindowPlacement.Floating
+        } else {
+            savedBeforeFullscreen
+        }
+        return if (enterFullscreen) {
+            val nextSaved = if (current == WindowPlacement.Fullscreen) safeSaved else current
+            WindowPlacement.Fullscreen to nextSaved
+        } else {
+            val restored = if (current == WindowPlacement.Fullscreen) safeSaved else current
+            restored to safeSaved
+        }
+    }
 }
 
 private fun createAppIconImage(darkTheme: Boolean = true): BufferedImage {
@@ -579,6 +620,33 @@ fun main(args: Array<String>) {
             size = DpSize(1280.dp, 820.dp),
             position = WindowPosition(Alignment.Center),
         )
+        var placementBeforeFullscreen by remember { mutableStateOf(WindowPlacement.Floating) }
+        val applyFullscreen: (Boolean) -> Unit = { enter ->
+            val (nextPlacement, nextSaved) = DesktopWindowController.computePlacementTransition(
+                current = windowState.placement,
+                savedBeforeFullscreen = placementBeforeFullscreen,
+                enterFullscreen = enter,
+            )
+            placementBeforeFullscreen = nextSaved
+            windowState.placement = nextPlacement
+            DesktopWindowController.syncFullscreen(nextPlacement == WindowPlacement.Fullscreen)
+        }
+        DisposableEffect(windowState) {
+            DesktopWindowController.onSetFullscreen = applyFullscreen
+            onDispose {
+                if (DesktopWindowController.onSetFullscreen === applyFullscreen) {
+                    DesktopWindowController.onSetFullscreen = null
+                }
+                DesktopWindowController.syncFullscreen(false)
+            }
+        }
+        LaunchedEffect(windowState.placement) {
+            val full = windowState.placement == WindowPlacement.Fullscreen
+            DesktopWindowController.syncFullscreen(full)
+            if (!full) {
+                placementBeforeFullscreen = windowState.placement
+            }
+        }
         var mainAwtWindow by remember { mutableStateOf<java.awt.Window?>(null) }
         val restoreMainWindow: () -> Unit = {
             showMainWindow = true
@@ -689,10 +757,22 @@ fun main(args: Array<String>) {
                 title = "译幕 Voxtitle",
                 icon = iconPainter,
                 onPreviewKeyEvent = { keyEvent ->
-                    if (keyEvent.type == KeyEventType.KeyDown && keyEvent.key == Key.Escape) {
-                        if (DesktopBackDispatcher.hasEnabledCallback()) {
-                            DesktopBackDispatcher.dispatchBack()
-                        } else false
+                    if (keyEvent.type == KeyEventType.KeyDown) {
+                        when (keyEvent.key) {
+                            Key.F11 -> {
+                                DesktopWindowController.toggleFullscreen()
+                                true
+                            }
+                            Key.Escape -> {
+                                if (DesktopBackDispatcher.hasEnabledCallback()) {
+                                    DesktopBackDispatcher.dispatchBack()
+                                } else if (DesktopWindowController.isFullscreen) {
+                                    DesktopWindowController.setFullscreen(false)
+                                    true
+                                } else false
+                            }
+                            else -> false
+                        }
                     } else false
                 },
             ) {
@@ -746,7 +826,7 @@ fun main(args: Array<String>) {
                     )
                 }
 
-                LaunchedEffect(window, windowDark) {
+                LaunchedEffect(window, windowDark, windowState.placement) {
                     applyWindowDarkTitleBar(window, windowDark)
                 }
 

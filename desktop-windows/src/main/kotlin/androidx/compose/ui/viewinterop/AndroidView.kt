@@ -166,8 +166,9 @@ fun <T : View> AndroidView(
                     }
                 }
                 val subText by DesktopPlayerEngine.currentEmbeddedSubtitleText
+                val subCue by DesktopPlayerEngine.currentEmbeddedSubtitleCue
                 val subVisible = view.subtitleView?.visibleState?.value != false
-                if (subVisible && subText.isNotBlank()) {
+                if (subVisible && subCue == null && subText.isNotBlank()) {
                     val padFrac = view.subtitleView?.bottomPaddingFractionState?.floatValue ?: 0.08f
                     val bottomPadDp = with(LocalDensity.current) {
                         (containerHeightPx * padFrac).toDp().coerceAtLeast(24.dp)

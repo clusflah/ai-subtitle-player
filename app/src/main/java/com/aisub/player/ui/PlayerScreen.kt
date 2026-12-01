@@ -319,6 +319,17 @@ private fun PlayerContent(
     val subtitleNow = vm.subtitleTime(positionMs)
     val effectiveDelayMs = state.effectiveSubtitleDelayMs
     val current = state.cues.cueAt(subtitleNow - effectiveDelayMs)
+    LaunchedEffect(player, effectiveDelayMs, state.settings) {
+        when (val activePlayer = player) {
+            is com.aisub.player.media.MpvPlayer -> {
+                activePlayer.setSubtitleDelayMs(effectiveDelayMs)
+                activePlayer.applySubtitleStyle(state.settings)
+            }
+            is com.aisub.player.media.VlcPlayer -> {
+                activePlayer.setSubtitleDelayMs(effectiveDelayMs)
+            }
+        }
+    }
 
     // ---- 播放视频时不自动锁屏；暂停、播完、听音乐时按系统设置熄屏 ----
     val view = androidx.compose.ui.platform.LocalView.current
@@ -708,9 +719,36 @@ private fun PlayerContent(
                         (it.videoSurfaceView as? android.view.SurfaceView)?.let(vm.exoPlayer::setVideoSurfaceView)
                     }
 
-                    // 视频自带字幕和 AI 字幕同时显示时，把自带字幕抬高，避免叠在一起
+                    // 视频自带字幕和 AI 字幕同时显示时，把自带字幕抬高，避免叠在一起；同步用户的字号、颜色、底板、位置设置
                     val aiVisible = state.settings.showAiSubtitles && state.cues.isNotEmpty()
-                    it.subtitleView?.setBottomPaddingFraction(if (aiVisible) 0.32f else androidx.media3.ui.SubtitleView.DEFAULT_BOTTOM_PADDING_FRACTION)
+                    val baseStyle = state.settings.originalStyle
+                    val nativeFrac = (state.settings.subtitleOffset / 420f).coerceIn(0.02f, 0.42f)
+                    it.subtitleView?.let { sv ->
+                        sv.setBottomPaddingFraction(if (aiVisible) 0.32f else nativeFrac)
+                        sv.setFixedTextSize(
+                            android.util.TypedValue.COMPLEX_UNIT_SP,
+                            (18f * state.settings.subtitleScale * baseStyle.scale).coerceIn(10f, 52f),
+                        )
+                        val fgColor = (baseStyle.color and 0xFFFFFFFFL).toInt()
+                        val bgAlpha = (baseStyle.background.coerceIn(0f, 1f) * 255f).toInt().coerceIn(0, 255)
+                        val bgColor = android.graphics.Color.argb(bgAlpha, 0, 0, 0)
+                        val edgeType = if (bgAlpha > 0) {
+                            androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_NONE
+                        } else {
+                            androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW
+                        }
+                        val typeface = if (baseStyle.bold) android.graphics.Typeface.DEFAULT_BOLD else android.graphics.Typeface.DEFAULT
+                        sv.setStyle(
+                            androidx.media3.ui.CaptionStyleCompat(
+                                fgColor,
+                                bgColor,
+                                android.graphics.Color.TRANSPARENT,
+                                edgeType,
+                                android.graphics.Color.BLACK,
+                                typeface,
+                            ),
+                        )
+                    }
                     // 正在翻译直播自带字幕，或自带字幕已载入 AI 字幕：自带字幕不再原样显示，免得同一句出现两遍
                     val embeddedInAi = aiVisible && (state.embeddedTracks != null || state.extractingEmbedded)
                     it.subtitleView?.visibility = if (state.liveCaptions || embeddedInAi) android.view.View.GONE else android.view.View.VISIBLE
@@ -785,8 +823,15 @@ private fun PlayerContent(
                         val embeddedInAi = aiVisible && (state.embeddedTracks != null || state.extractingEmbedded)
                         val suppressNativeSub = state.liveCaptions || embeddedInAi
                         when (val activePlayer = player) {
-                            is com.aisub.player.media.MpvPlayer -> activePlayer.setEmbeddedSubtitlesSuppressed(suppressNativeSub)
-                            is com.aisub.player.media.VlcPlayer -> activePlayer.setEmbeddedSubtitlesSuppressed(suppressNativeSub)
+                            is com.aisub.player.media.MpvPlayer -> {
+                                activePlayer.setEmbeddedSubtitlesSuppressed(suppressNativeSub)
+                                activePlayer.setSubtitleDelayMs(effectiveDelayMs)
+                                activePlayer.applySubtitleStyle(state.settings)
+                            }
+                            is com.aisub.player.media.VlcPlayer -> {
+                                activePlayer.setEmbeddedSubtitlesSuppressed(suppressNativeSub)
+                                activePlayer.setSubtitleDelayMs(effectiveDelayMs)
+                            }
                         }
                         vm.extras.attachVideoView(it.videoSurfaceView)
                     },
@@ -2656,10 +2701,10 @@ private fun TrackPanel(vm: MainViewModel, state: UiState, ai: Boolean, onSubtitl
             return@Column
         }
 
-        // ---------------- 视频自带字幕：文件里的字幕轨，按原样显示 ----------------
+        // ---------------- 视频自带与外挂字幕：轨道切换、字幕时间与样式调节 ----------------
         SheetHeader("字幕", embeddedOpen) { embeddedOpen = !embeddedOpen }
         if (embeddedOpen) {
-            PanelHint("视频文件里的字幕轨，按字幕文件原样显示（ASS 的位置、字体、特效由文件决定）")
+            PanelHint("选择视频自带字幕轨或外挂字幕，可调整字幕延迟与字体样式（图形字幕及特效 ASS 部分样式由原文件决定）")
             val hasLoadedCues = state.cues.isNotEmpty()
             val textDisabled = remember(version, player) { C.TRACK_TYPE_TEXT in player.trackSelectionParameters.disabledTrackTypes }
             if (hasLoadedCues) {
@@ -2726,6 +2771,24 @@ private fun TrackPanel(vm: MainViewModel, state: UiState, ai: Boolean, onSubtitl
             if (!live && state.hasOriginalSubtitleBackup) {
                 ActionRow(AppIcons.History, "恢复原有字幕", subtitle = "还原语音识别或翻译前备份的原始字幕") { vm.restoreOriginalSubtitles() }
             }
+            GroupLabel("时间与样式")
+            if (hasLoadedCues && state.settings.showAiSubtitles && state.cues.any { !it.translation.isNullOrBlank() }) {
+                Box(Modifier.padding(horizontal = 20.dp, vertical = 6.dp)) {
+                    DisplayModeSelector(state.settings.showOriginal, state.settings.showTranslation) { o, t ->
+                        vm.updateSettings(state.settings.copy(showOriginal = o, showTranslation = t))
+                    }
+                }
+            }
+            ActionRow(
+                AppIcons.History,
+                "字幕延迟",
+                subtitle = if (state.subtitleDelayMs == 0L) "字幕和声音对不上时调整" else "%+.1f 秒".format(state.subtitleDelayMs / 1000f),
+            ) { onSubtitleAction(SubtitleAction.DELAY) }
+            ActionRow(
+                AppIcons.Edit,
+                "字幕样式",
+                subtitle = "调整字号、颜色、底板、粗细和位置",
+            ) { onSubtitleAction(SubtitleAction.STYLE) }
             GroupLabel("字幕文件")
             ActionRow(AppIcons.File, "选择字幕文件", subtitle = "SRT / ASS / VTT / SMI / ZIP，可以翻译、朗读") { onSubtitleAction(SubtitleAction.IMPORT) }
             ActionRow(AppIcons.Search, "在线下载字幕", subtitle = "射手网 / OpenSubtitles") { onSubtitleAction(SubtitleAction.ONLINE) }

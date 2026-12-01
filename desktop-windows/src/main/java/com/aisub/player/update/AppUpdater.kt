@@ -409,9 +409,12 @@ class AppUpdater(
                     append("点击「立即退出并安装更新」将自动关闭当前窗口并启动安装向导。")
                 }
             }
+            val parent = AlertDialog.findActiveParentWindow()
+            val workArea = AlertDialog.resolveWorkArea(parent)
+            val content = AlertDialog.buildDesktopMessageComponent(msg, workArea)
             val choice = JOptionPane.showOptionDialog(
-                null,
-                msg,
+                parent,
+                content,
                 "更新准备就绪 (${rel.tag})",
                 JOptionPane.DEFAULT_OPTION,
                 JOptionPane.INFORMATION_MESSAGE,

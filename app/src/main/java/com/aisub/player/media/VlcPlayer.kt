@@ -529,6 +529,14 @@ class VlcPlayer(context: Context, private val proxy: MediaProxy) : SimpleBasePla
         return Futures.immediateVoidFuture()
     }
 
+    private var subtitleDelayMs: Long = 0L
+
+    fun setSubtitleDelayMs(delayMs: Long) {
+        if (subtitleDelayMs == delayMs) return
+        subtitleDelayMs = delayMs
+        runCatching { mp.setSpuDelay(delayMs * 1000L) }
+    }
+
     fun setEmbeddedSubtitlesSuppressed(suppressed: Boolean) {
         if (suppressNativeSubtitles == suppressed) return
         suppressNativeSubtitles = suppressed
@@ -592,6 +600,7 @@ class VlcPlayer(context: Context, private val proxy: MediaProxy) : SimpleBasePla
             }
             spuTracks.isNotEmpty() && mp.spuTrack >= 0 -> mp.setSpuTrack(-1)
         }
+        runCatching { mp.setSpuDelay(subtitleDelayMs * 1000L) }
         mp.setVideoTrackEnabled(C.TRACK_TYPE_VIDEO !in trackParams.disabledTrackTypes)
     }
 

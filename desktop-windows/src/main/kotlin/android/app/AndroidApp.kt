@@ -10,12 +10,23 @@ import android.os.IBinder
 import android.util.Rational
 import android.view.View
 import android.view.Window
+import java.awt.Dimension
+import java.awt.GraphicsEnvironment
+import java.awt.Rectangle
+import java.awt.Toolkit
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
+import javax.swing.BorderFactory
+import javax.swing.JComponent
+import javax.swing.JFrame
 import javax.swing.JOptionPane
+import javax.swing.JScrollPane
+import javax.swing.JTextArea
+import javax.swing.ScrollPaneConstants
 import javax.swing.SwingUtilities
+import javax.swing.UIManager
 
 open class Application : Context() {
     open fun onCreate() {}
@@ -192,6 +203,84 @@ class AlertDialog {
         fun onClick(dialog: AlertDialog, which: Int)
     }
 
+    companion object {
+        fun findActiveParentWindow(): java.awt.Window? = runCatching {
+            if (GraphicsEnvironment.isHeadless()) return@runCatching null
+            val windows = java.awt.Window.getWindows()
+            windows.firstOrNull { it.isShowing && it.isActive }
+                ?: windows.firstOrNull { it.isShowing && it is JFrame }
+        }.getOrNull()
+
+        fun resolveWorkArea(parent: java.awt.Window? = null): Rectangle = runCatching {
+            if (GraphicsEnvironment.isHeadless()) return@runCatching Rectangle(0, 0, 1280, 720)
+            val gc = parent?.graphicsConfiguration
+                ?: GraphicsEnvironment.getLocalGraphicsEnvironment().defaultScreenDevice.defaultConfiguration
+            val bounds = gc.bounds
+            val insets = Toolkit.getDefaultToolkit().getScreenInsets(gc)
+            Rectangle(
+                bounds.x + insets.left,
+                bounds.y + insets.top,
+                (bounds.width - insets.left - insets.right).coerceAtLeast(360),
+                (bounds.height - insets.top - insets.bottom).coerceAtLeast(320),
+            )
+        }.getOrDefault(Rectangle(0, 0, 1280, 720))
+
+        /**
+         * 为桌面端 Swing 弹窗构造自动换行、尺寸受控且超长时可滚动的消息组件，
+         * 避免 `JOptionPane` 直接传入长文本时把窗口撑出屏幕。
+         */
+        fun buildDesktopMessageComponent(
+            text: String,
+            workArea: Rectangle = resolveWorkArea(),
+        ): JComponent {
+            val maxContentWidth = minOf(480, (workArea.width * 0.55).toInt()).coerceAtLeast(300)
+            val minContentWidth = minOf(280, maxContentWidth)
+            val maxContentHeight = minOf(280, (workArea.height * 0.42).toInt()).coerceAtLeast(160)
+
+            val area = JTextArea(text).apply {
+                isEditable = false
+                font = UIManager.getFont("Label.font") ?: font
+                lineWrap = false
+                wrapStyleWord = false
+                border = BorderFactory.createEmptyBorder(4, 6, 4, 6)
+            }
+
+            // 先测量未换行时的自然宽度，短提示保持紧凑，长文本限制在 maxContentWidth 内自动折行
+            val rawWidth = runCatching { area.preferredSize.width + 16 }.getOrDefault(maxContentWidth)
+            val contentWidth = rawWidth.coerceIn(minContentWidth, maxContentWidth)
+
+            area.lineWrap = true
+            area.wrapStyleWord = true
+            area.setSize(Dimension(contentWidth, Short.MAX_VALUE.toInt()))
+            val wrappedHeight = runCatching { area.preferredSize.height }.getOrDefault(maxContentHeight)
+                .coerceAtLeast(24)
+            area.caretPosition = 0
+
+            return if (wrappedHeight > maxContentHeight) {
+                area.isOpaque = true
+                area.background = UIManager.getColor("TextArea.background") ?: java.awt.Color.WHITE
+                area.border = BorderFactory.createEmptyBorder(8, 10, 8, 10)
+                val scrollSize = Dimension(contentWidth + 20, maxContentHeight)
+                JScrollPane(
+                    area,
+                    ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED,
+                    ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER,
+                ).apply {
+                    verticalScrollBar.unitIncrement = 16
+                    preferredSize = scrollSize
+                    maximumSize = scrollSize
+                }
+            } else {
+                area.isOpaque = false
+                area.border = BorderFactory.createEmptyBorder(2, 0, 2, 0)
+                val compactSize = Dimension(contentWidth, wrappedHeight + 6)
+                area.preferredSize = compactSize
+                area.maximumSize = compactSize
+                area
+            }
+        }
+    }
+
     class Builder(private val context: Context) {
         private var title: CharSequence = "提示"
         private var message: CharSequence? = null
@@ -235,9 +324,12 @@ class AlertDialog {
                 neutralText?.let { options.add(it.toString()) }
                 negativeText?.let { options.add(it.toString()) }
                 if (options.isEmpty()) options.add("确定")
+                val parent = findActiveParentWindow()
+                val workArea = resolveWorkArea(parent)
+                val content = buildDesktopMessageComponent(message?.toString() ?: "", workArea)
                 val res = JOptionPane.showOptionDialog(
-                    null,
-                    message?.toString() ?: "",
+                    parent,
+                    content,
                     title.toString(),
                     JOptionPane.DEFAULT_OPTION,
                     JOptionPane.INFORMATION_MESSAGE,

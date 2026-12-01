@@ -124,9 +124,11 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
@@ -251,6 +253,7 @@ private fun PlayerContent(
     val context = LocalContext.current
     val activity = context as? Activity
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val isDesktopFullscreen = com.aisub.player.desktop.DesktopWindowController.isFullscreen
 
     // ---- 播放状态轮询 ----
     var positionMs by remember { mutableLongStateOf(0L) }
@@ -323,6 +326,12 @@ private fun PlayerContent(
     val subtitleNow = vm.subtitleTime(positionMs)
     val effectiveDelayMs = state.effectiveSubtitleDelayMs
     val current = state.cues.cueAt(subtitleNow - effectiveDelayMs)
+    val embeddedCue by com.aisub.player.desktop.DesktopPlayerEngine.currentEmbeddedSubtitleCue
+    LaunchedEffect(player, effectiveDelayMs) {
+        (player as? com.aisub.player.desktop.DesktopExoPlayer)?.setSubtitleDelayMs(effectiveDelayMs)
+        (player as? com.aisub.player.media.MpvPlayer)?.setSubtitleDelayMs(effectiveDelayMs)
+        (player as? com.aisub.player.media.VlcPlayer)?.setSubtitleDelayMs(effectiveDelayMs)
+    }
 
     // 同步应用内字幕活跃状态，供桌面全局悬浮字幕感知并自动避让双重叠加
     val inAppSubActive = isPlaying && state.settings.showAiSubtitles &&
@@ -354,6 +363,7 @@ private fun PlayerContent(
     }
     DisposableEffect(Unit) {
         onDispose {
+            com.aisub.player.desktop.DesktopWindowController.setFullscreen(false)
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             activity?.window?.let { w ->
                 val insets = WindowCompat.getInsetsController(w, w.decorView)
@@ -446,8 +456,6 @@ private fun PlayerContent(
             indicator = null
         }
     }
-    BackHandler(enabled = showMore) { showMore = false }
-    BackHandler(enabled = locked) { indicator = AppIcons.Lock to "已锁定，点右侧锁图标解锁" }
 
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/x-subrip")) { uri ->
         if (uri != null) vm.exportSrt(uri, pendingExport)
@@ -558,8 +566,16 @@ private fun PlayerContent(
             }
         }
     }
+    val anySheetOpen = dialog != null || renaming != null || editing != null ||
+        showOnline || showStyle || showRoles || showMore || showTracks || showCues || showNav || showBookmarks || showSkip || showChannels
+    // 全屏状态下按 Esc 先退出全屏，再按一次才返回上一页；弹窗/更多菜单打开或锁屏时优先级更高
+    BackHandler(enabled = isDesktopFullscreen && !locked && !anySheetOpen) {
+        com.aisub.player.desktop.DesktopWindowController.setFullscreen(false)
+        indicator = AppIcons.FullscreenExit to "已退出全屏"
+    }
     // 更多菜单打开时按 Esc 先收起更多菜单，不直接退出播放页
     BackHandler(enabled = showMore) { showMore = false }
+    BackHandler(enabled = locked) { indicator = AppIcons.Lock to "已锁定，点右侧锁图标解锁" }
     // 返回键先收起控制栏，再按一次才退出播放页
     BackHandler(enabled = tv && controls && !locked && !showMore && !musicMode) { controls = false }
     val seekBy: (Long) -> Unit = { delta ->
@@ -573,14 +589,20 @@ private fun PlayerContent(
     }
     /** 长按方向键时越跳越远：10 秒起，最多一次 60 秒 */
     fun seekStep(e: KeyEvent) = (10_000L * (1 + android.view.KeyEvent.fromNative(e.nativeKeyEvent).repeatCount / 5)).coerceAtMost(60_000L)
-    val anySheetOpen = dialog != null || renaming != null || editing != null ||
-        showOnline || showStyle || showRoles || showMore || showTracks || showCues || showNav || showBookmarks || showSkip || showChannels
     val onDesktopKey: (KeyEvent) -> Boolean = desktopHandler@{ e ->
         if (tv || musicMode || anySheetOpen) return@desktopHandler false
         val down = e.type == KeyEventType.KeyDown
         val native = android.view.KeyEvent.fromNative(e.nativeKeyEvent)
         val code = native.keyCode
         if (!down) return@desktopHandler false
+        if (e.key == Key.F) {
+            if (native.repeatCount == 0 && !locked) {
+                val nowFull = com.aisub.player.desktop.DesktopWindowController.toggleFullscreen()
+                indicator = (if (nowFull) AppIcons.Fullscreen else AppIcons.FullscreenExit) to (if (nowFull) "已进入全屏" else "已退出全屏")
+                interactions++
+            }
+            return@desktopHandler true
+        }
         interactions++
         when (code) {
             android.view.KeyEvent.KEYCODE_SPACE -> {
@@ -617,7 +639,12 @@ private fun PlayerContent(
                 true
             }
             android.view.KeyEvent.KEYCODE_BACK -> {
-                onBack()
+                if (isDesktopFullscreen) {
+                    com.aisub.player.desktop.DesktopWindowController.setFullscreen(false)
+                    indicator = AppIcons.FullscreenExit to "已退出全屏"
+                } else {
+                    onBack()
+                }
                 true
             }
             else -> false
@@ -749,9 +776,18 @@ private fun PlayerContent(
                 val embeddedInAi = aiVisible && (state.embeddedTracks != null || state.extractingEmbedded)
                 val showNativeSub = !state.liveCaptions && !embeddedInAi
                 it.subtitleView?.syncVisible(showNativeSub)
-                (it.player as? com.aisub.player.desktop.DesktopExoPlayer)?.setEmbeddedSubtitlesSuppressed(!showNativeSub)
-                (it.player as? com.aisub.player.media.MpvPlayer)?.setEmbeddedSubtitlesSuppressed(!showNativeSub)
-                (it.player as? com.aisub.player.media.VlcPlayer)?.setEmbeddedSubtitlesSuppressed(!showNativeSub)
+                (it.player as? com.aisub.player.desktop.DesktopExoPlayer)?.let { p ->
+                    p.setEmbeddedSubtitlesSuppressed(!showNativeSub)
+                    p.setSubtitleDelayMs(effectiveDelayMs)
+                }
+                (it.player as? com.aisub.player.media.MpvPlayer)?.let { p ->
+                    p.setEmbeddedSubtitlesSuppressed(!showNativeSub)
+                    p.setSubtitleDelayMs(effectiveDelayMs)
+                }
+                (it.player as? com.aisub.player.media.VlcPlayer)?.let { p ->
+                    p.setEmbeddedSubtitlesSuppressed(!showNativeSub)
+                    p.setSubtitleDelayMs(effectiveDelayMs)
+                }
             },
             modifier = Modifier.fillMaxSize(),
         )
@@ -770,16 +806,41 @@ private fun PlayerContent(
             val bar = (viewHeightPx - videoBottomPx).toDp()
             videoBottomPx.toDp().takeIf { resizeIndex == 0 && videoBottomPx > 0 && bar >= 100.dp && !audioOnly && !PipState.inPip }
         }
-        if (!musicMode) SubtitleOverlay(
-            cue = current, settings = state.settings, below = below?.plus(12.dp),
-            // 暂停时底栏多一行逐帧、截图按钮，字幕再往上让一些
-            bottomPadding = when {
-                !controls || PipState.inPip -> 0
-                !wantsPlay && !audioOnly && state.current?.isVideo != false && !isLive -> 210
-                else -> 150
-            }.dp + state.settings.subtitleOffset.dp,
-            topPadding = (if (controls && !PipState.inPip) 72 else 0).dp,
-        )
+        val baseSubBottomPadding = when {
+            !controls || PipState.inPip -> 0
+            !wantsPlay && !audioOnly && state.current?.isVideo != false && !isLive -> 210
+            else -> 150
+        }.dp + state.settings.subtitleOffset.dp
+        val subTopPadding = (if (controls && !PipState.inPip) 72 else 0).dp
+        val aiSubActive = state.settings.showAiSubtitles && state.cues.isNotEmpty()
+        val nativeSubEmbeddedInAi = aiSubActive && (state.embeddedTracks != null || state.extractingEmbedded)
+        val showStyledEmbeddedCue = !state.liveCaptions && !nativeSubEmbeddedInAi && embeddedCue != null
+        if (!musicMode) {
+            if (aiSubActive) {
+                SubtitleOverlay(
+                    cue = current, settings = state.settings, below = below?.plus(12.dp),
+                    bottomPadding = baseSubBottomPadding,
+                    topPadding = subTopPadding,
+                )
+                if (showStyledEmbeddedCue) {
+                    SubtitleOverlay(
+                        cue = embeddedCue,
+                        settings = state.settings.copy(showAiSubtitles = true, topLineFromTop = -1),
+                        below = null,
+                        bottomPadding = baseSubBottomPadding + 68.dp,
+                        topPadding = subTopPadding,
+                    )
+                }
+            } else if (showStyledEmbeddedCue) {
+                SubtitleOverlay(
+                    cue = embeddedCue,
+                    settings = state.settings.copy(showAiSubtitles = true),
+                    below = below?.plus(12.dp),
+                    bottomPadding = baseSubBottomPadding,
+                    topPadding = subTopPadding,
+                )
+            }
+        }
         // 直播实时字幕一直出不来：在字幕的位置说明原因（控制栏收起时也看得到）
         if (!musicMode && current == null && state.liveHint != null) {
             val hintShape = RoundedCornerShape(12.dp)
@@ -1549,16 +1610,17 @@ private fun PlayerContent(
                             }
                         } else {
                             DockButton(
-                                icon = AppIcons.ScreenRotation,
-                                label = "旋转屏幕",
+                                icon = if (isDesktopFullscreen) AppIcons.FullscreenExit else AppIcons.Fullscreen,
+                                label = if (isDesktopFullscreen) "退出全屏" else "全屏",
                                 modifier = Modifier.weight(1f),
-                                iconSize = 21.dp,
+                                iconSize = 23.dp,
                                 active = effectiveSlot == 5 && targetSlot != 3,
                                 onFocusChange = { if (it) focusedSlot = 5 else if (focusedSlot == 5) focusedSlot = -1 },
                             ) {
                                 targetSlot = 5; pulseTick++
-                                activity?.requestedOrientation =
-                                    if (landscape) ActivityInfo.SCREEN_ORIENTATION_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                                val nowFull = com.aisub.player.desktop.DesktopWindowController.toggleFullscreen()
+                                indicator = (if (nowFull) AppIcons.Fullscreen else AppIcons.FullscreenExit) to
+                                    (if (nowFull) "已进入全屏" else "已退出全屏")
                                 interactions++
                             }
                         }
@@ -2756,10 +2818,10 @@ private fun TrackPanel(vm: MainViewModel, state: UiState, ai: Boolean, onSubtitl
             return@Column
         }
 
-        // ---------------- 视频自带字幕：文件里的字幕轨，按原样显示 ----------------
+        // ---------------- 视频自带与外挂字幕：轨道切换、字幕时间与样式调节 ----------------
         SheetHeader("字幕", embeddedOpen) { embeddedOpen = !embeddedOpen }
         if (embeddedOpen) {
-            PanelHint("视频文件里的字幕轨，按字幕文件原样显示（ASS 的位置、字体、特效由文件决定）")
+            PanelHint("选择视频自带字幕轨或外挂字幕，可调整字幕延迟与字体样式（图形字幕及特效 ASS 部分样式由原文件决定）")
             val hasLoadedCues = state.cues.isNotEmpty()
             val textDisabled = remember(version, player) { C.TRACK_TYPE_TEXT in player.trackSelectionParameters.disabledTrackTypes }
             if (hasLoadedCues) {
@@ -2826,6 +2888,24 @@ private fun TrackPanel(vm: MainViewModel, state: UiState, ai: Boolean, onSubtitl
             if (!live && state.hasOriginalSubtitleBackup) {
                 ActionRow(AppIcons.History, "恢复原有字幕", subtitle = "还原语音识别或翻译前备份的原始字幕") { vm.restoreOriginalSubtitles() }
             }
+            GroupLabel("时间与样式")
+            if (hasLoadedCues && state.settings.showAiSubtitles && state.cues.any { !it.translation.isNullOrBlank() }) {
+                Box(Modifier.padding(horizontal = 20.dp, vertical = 6.dp)) {
+                    DisplayModeSelector(state.settings.showOriginal, state.settings.showTranslation) { o, t ->
+                        vm.updateSettings(state.settings.copy(showOriginal = o, showTranslation = t))
+                    }
+                }
+            }
+            ActionRow(
+                AppIcons.History,
+                "字幕延迟",
+                subtitle = if (state.subtitleDelayMs == 0L) "字幕和声音对不上时调整（也可按 [ / ] 微调）" else "%+.1f 秒".format(state.subtitleDelayMs / 1000f),
+            ) { onSubtitleAction(SubtitleAction.DELAY) }
+            ActionRow(
+                AppIcons.Edit,
+                "字幕样式",
+                subtitle = "调整字号、颜色、底板、粗细和位置",
+            ) { onSubtitleAction(SubtitleAction.STYLE) }
             GroupLabel("字幕文件")
             ActionRow(AppIcons.File, "选择字幕文件", subtitle = "SRT / ASS / VTT / SMI / ZIP，可以翻译、朗读") { onSubtitleAction(SubtitleAction.IMPORT) }
             ActionRow(AppIcons.Search, "在线下载字幕", subtitle = "射手网 / OpenSubtitles") { onSubtitleAction(SubtitleAction.ONLINE) }

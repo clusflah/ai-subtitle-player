@@ -447,6 +447,60 @@ class MpvPlayer(
         }
     }
 
+    private var subtitleDelayMs: Long = 0L
+    private var subtitleScaleFactor: Double = 1.0
+    private var subtitlePosPercent: Long = 92L
+    private var subtitleColorHex: String = "#FFFFFF"
+    private var subtitleBackColorHex: String = "#99000000"
+    private var subtitleBoldFlag: Boolean = false
+
+    fun setSubtitleDelayMs(delayMs: Long) {
+        if (subtitleDelayMs == delayMs) return
+        subtitleDelayMs = delayMs
+        mainHandler.post {
+            if (!released) {
+                runCatching { bridge.setPropertyDouble("sub-delay", delayMs / 1000.0) }
+            }
+        }
+    }
+
+    fun applySubtitleStyle(settings: com.aisub.player.AppSettings) {
+        val line = settings.originalStyle
+        val scale = (settings.subtitleScale * line.scale).coerceIn(0.35f, 3.2f).toDouble()
+        val pos = (100L - (settings.subtitleOffset * 0.22f).toLong()).coerceIn(50L, 100L)
+        val colorHex = "#%06X".format(java.util.Locale.US, line.color and 0xFFFFFFL)
+        val alphaByte = (line.background.coerceIn(0f, 1f) * 255f).toInt().coerceIn(0, 255)
+        val backHex = "#%02X000000".format(java.util.Locale.US, alphaByte)
+        val bold = line.bold
+        if (subtitleScaleFactor == scale &&
+            subtitlePosPercent == pos &&
+            subtitleColorHex == colorHex &&
+            subtitleBackColorHex == backHex &&
+            subtitleBoldFlag == bold
+        ) return
+        subtitleScaleFactor = scale
+        subtitlePosPercent = pos
+        subtitleColorHex = colorHex
+        subtitleBackColorHex = backHex
+        subtitleBoldFlag = bold
+        mainHandler.post {
+            if (!released) {
+                applySubtitlePropsInternal()
+            }
+        }
+    }
+
+    private fun applySubtitlePropsInternal() {
+        runCatching {
+            bridge.setPropertyDouble("sub-delay", subtitleDelayMs / 1000.0)
+            bridge.setPropertyDouble("sub-scale", subtitleScaleFactor)
+            bridge.setPropertyLong("sub-pos", subtitlePosPercent)
+            bridge.setPropertyString("sub-color", subtitleColorHex)
+            bridge.setPropertyString("sub-back-color", subtitleBackColorHex)
+            bridge.setPropertyBoolean("sub-bold", subtitleBoldFlag)
+        }
+    }
+
     private fun isLowRamOr32BitDevice(): Boolean {
         val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val is32Bit = Build.SUPPORTED_64_BIT_ABIS.isEmpty()
@@ -871,6 +925,7 @@ class MpvPlayer(
                 }
             }
         }
+        applySubtitlePropsInternal()
 
         val videoDisabled = C.TRACK_TYPE_VIDEO in trackParams.disabledTrackTypes
         if (videoDisabled) {

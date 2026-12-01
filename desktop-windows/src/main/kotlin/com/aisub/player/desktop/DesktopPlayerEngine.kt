@@ -150,8 +150,9 @@ object DesktopPlayerEngine {
     /** 仅供 Canvas 绘制阶段订阅的帧序号，避免触发外层 Composable 重组与布局 */
     val frameTick = mutableLongStateOf(0L)
 
-    /** 桌面端 MPV/FFmpeg 自带文本字幕当前显示文本，由 PlayerView 叠加绘制 */
+    /** 桌面端 MPV/FFmpeg 自带文本字幕当前显示文本与结构化字幕块，由播放页按用户字幕样式叠加绘制 */
     val currentEmbeddedSubtitleText = androidx.compose.runtime.mutableStateOf("")
+    val currentEmbeddedSubtitleCue = androidx.compose.runtime.mutableStateOf<Cue?>(null)
 
     @Volatile
     var currentDrawBitmap: ImageBitmap? = null
@@ -710,6 +711,7 @@ object DesktopPlayerEngine {
             currentDrawBitmap = null
             _currentFrameFlow.value = null
             currentEmbeddedSubtitleText.value = ""
+            currentEmbeddedSubtitleCue.value = null
             frameTick.longValue = frameCounter.incrementAndGet()
         }
     }
@@ -1292,6 +1294,21 @@ class DesktopExoPlayer(
     private var lastRenderedFfmpegSubText: String = ""
     @Volatile
     private var suppressEmbeddedRender: Boolean = false
+    @Volatile
+    private var subtitleDelayMs: Long = 0L
+
+    fun setSubtitleDelayMs(delayMs: Long) {
+        if (subtitleDelayMs == delayMs) return
+        subtitleDelayMs = delayMs
+        if (ffmpegRunning.get()) {
+            updateFfmpegRenderedSubtitle(currentPosition)
+        } else {
+            vlcExecutor.execute {
+                val mp = vlcMp ?: return@execute
+                runCatching { mp.subpictures().setDelay(delayMs * 1000L) }
+            }
+        }
+    }
 
     fun setEmbeddedSubtitlesSuppressed(suppressed: Boolean) {
         if (suppressEmbeddedRender == suppressed) return
@@ -1861,12 +1878,14 @@ class DesktopExoPlayer(
     private fun clearRenderedEmbeddedSubtitle() {
         lastRenderedFfmpegSubText = ""
         DesktopPlayerEngine.currentEmbeddedSubtitleText.value = ""
+        DesktopPlayerEngine.currentEmbeddedSubtitleCue.value = null
         notifyMain { listeners.forEach { it.onCues(androidx.media3.common.text.CueGroup()) } }
     }
 
     private fun updateFfmpegRenderedSubtitle(posMs: Long) {
         if (DesktopPlayerEngine.activePlayer !== this) return
         val subIdx = selectedFfmpegSubStreamIdx
+        val effectivePosMs = posMs - subtitleDelayMs
         val activeCues = if (subIdx < 0 || suppressEmbeddedRender || C.TRACK_TYPE_TEXT in trackSelectionParameters.disabledTrackTypes) {
             emptyList()
         } else {
@@ -1874,15 +1893,24 @@ class DesktopExoPlayer(
             if (subMeta == null || subMeta.imageBased) {
                 emptyList()
             } else {
-                ffmpegSubCueMap[subIdx]?.filter { posMs in it.startMs..it.endMs }.orEmpty()
+                ffmpegSubCueMap[subIdx]?.filter { effectivePosMs in it.startMs..it.endMs }.orEmpty()
             }
+        }
+        val mergedText = activeCues.map { it.text.trim() }.filter { it.isNotEmpty() }.joinToString("\n")
+        val mergedTrans = activeCues.mapNotNull { it.translation?.trim() }.filter { it.isNotEmpty() }.joinToString("\n").ifEmpty { null }
+        val cueNow = when {
+            mergedText.isEmpty() && mergedTrans == null -> null
+            mergedText.isEmpty() -> Cue(0, effectivePosMs, effectivePosMs + 1000L, mergedTrans.orEmpty(), null)
+            else -> Cue(0, effectivePosMs, effectivePosMs + 1000L, mergedText, mergedTrans)
         }
         val displayLines = activeCues.flatMap { c -> listOfNotNull(c.translation, c.text).filter { it.isNotBlank() } }
         val textNow = displayLines.joinToString("\n")
-        if (textNow == lastRenderedFfmpegSubText) return
-        lastRenderedFfmpegSubText = textNow
+        val renderKey = "${cueNow?.text.orEmpty()}\u0000${cueNow?.translation.orEmpty()}"
+        if (renderKey == lastRenderedFfmpegSubText) return
+        lastRenderedFfmpegSubText = renderKey
         if (DesktopPlayerEngine.activePlayer === this@DesktopExoPlayer) {
             DesktopPlayerEngine.currentEmbeddedSubtitleText.value = textNow
+            DesktopPlayerEngine.currentEmbeddedSubtitleCue.value = cueNow
         }
         val mediaCues = if (textNow.isEmpty()) emptyList() else listOf(
             androidx.media3.common.text.Cue.Builder().setText(textNow).build(),
@@ -1937,6 +1965,7 @@ class DesktopExoPlayer(
                 if (matched != null) runCatching { mp.subpictures().setTrack(matched) }
             }
         }
+        runCatching { mp.subpictures().setDelay(subtitleDelayMs * 1000L) }
     }
 
     private fun applyTrackSelection(params: TrackSelectionParameters) {

@@ -149,7 +149,7 @@ fun SubtitleStyleEditor(s: AppSettings, onChange: (AppSettings) -> Unit) {
         Spacer(Modifier.height(8.dp))
         LineStyleEditor("译文", s.translationStyle) { onChange(s.copy(translationStyle = it)) }
         Spacer(Modifier.height(8.dp))
-        LineStyleEditor("原文", s.originalStyle) { onChange(s.copy(originalStyle = it)) }
+        LineStyleEditor("原文 / 单语字幕", s.originalStyle) { onChange(s.copy(originalStyle = it)) }
     }
 }
 

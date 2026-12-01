@@ -148,6 +148,10 @@ class VlcPlayer(context: Context, private val proxy: MediaProxy) : SimpleBasePla
         mp.setEmbeddedSubtitlesSuppressed(suppressed)
     }
 
+    fun setSubtitleDelayMs(delayMs: Long) {
+        mp.setSubtitleDelayMs(delayMs)
+    }
+
     /** VLC 的音轨、内嵌字幕轨转成 Media3 的 Tracks，播放页的音轨列表直接可用。 */
     private fun refreshTracks() {
         val groups = ArrayList<Tracks.Group>()
