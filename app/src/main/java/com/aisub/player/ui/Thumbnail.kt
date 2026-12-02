@@ -17,8 +17,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.produceState
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -100,8 +102,9 @@ fun MediaThumbnail(entry: MediaEntry, modifier: Modifier = Modifier) {
     }
     val context = LocalContext.current
     val thumbVersion = if (HistoryThumbs.needed(entry.uri)) HistoryThumbs.version else 0
-    val image by produceState<ImageBitmap?>(null, entry.uri, thumbVersion) {
-        value = withContext(Dispatchers.IO) {
+    var image by remember(entry.uri) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(entry.uri, thumbVersion) {
+        image = withContext(Dispatchers.IO) {
             if (entry.isVideo) ThumbCache.load(context, entry.uri)
             else com.aisub.player.music.MusicFeatures.thumbnail(context, entry.uri)?.asImageBitmap()
         }

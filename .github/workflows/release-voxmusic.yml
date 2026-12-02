@@ -75,10 +75,9 @@ jobs:
 
           ## VoxMusic v${VERSION} 更新内容
 
-          - **网络代理新增「HTTPS 代理（TLS 加密）」与用户名/密码鉴权支持（Android / TV）**：
-            - 代理类型新增 **HTTPS** 选项，通过本地回环 TLS 桥接加密连接公网 HTTPS 代理服务器（如 Nginx \`stream\` 四层 TLS 转发 Clash 端口）并校验证书链与域名，完整兼容应用内网络请求与内置 WebView 流媒体播放；
-            - 新增可选 **用户名 / 密码** 鉴权输入（支持密文显隐切换），自动响应 HTTP / HTTPS 代理 407 Basic 鉴权、SOCKS5 认证以及 WebView 代理认证请求；
-            - 「测试连接」新增 TLS 握手与证书校验，并对 407 认证失败与 Nginx 七层反代 \`CONNECT: 400\` 提供清晰诊断提示。
+          - **修复点击相似歌曲 / AI 荐歌进入新详情页时封面图残留与滚动位置未归顶的问题（Android / TV）**：
+            - 修复 \`NetImage\` 在图片地址变更后未重置旧封面位图的问题，切换歌曲详情或列表封面更新时立即刷新为目标歌曲封面；
+            - 为页面栈跳转与歌曲详情页增加按栈层级及条目 ID 的状态隔离，进入新歌曲详情页时自动回到顶部展示。
 
           > Spotify 官方客户端联动请在开发者后台添加包名 \`com.voxmusic.app\` 与 Redirect URI \`voxmusic://spotify-callback\`（App 登录页内置一键复制）。
           EOF

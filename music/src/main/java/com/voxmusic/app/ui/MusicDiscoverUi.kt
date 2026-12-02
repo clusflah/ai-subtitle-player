@@ -1036,6 +1036,7 @@ fun MusicDiscoverDetailScreen(
     }
 
     DetailScaffold(title = enriched.title, onBack = onBack) {
+        androidx.compose.runtime.key(item.id) {
         Column(
             Modifier
                 .fillMaxSize()
@@ -1150,6 +1151,7 @@ fun MusicDiscoverDetailScreen(
                 onOpenDetail = onSelectSongDetail,
                 modifier = Modifier.padding(horizontal = 16.dp),
             )
+        }
         }
     }
 }

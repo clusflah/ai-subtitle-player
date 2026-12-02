@@ -1199,6 +1199,7 @@ fun MusicDiscoverDetailScreen(
         title = enriched.title,
         onBack = onBack,
     ) {
+        androidx.compose.runtime.key(item.id) {
         Column(
             Modifier
                 .fillMaxSize()
@@ -1382,6 +1383,7 @@ fun MusicDiscoverDetailScreen(
                 onSelectSongWithQueue = onSelectSongWithQueue,
                 modifier = Modifier.padding(horizontal = 16.dp),
             )
+        }
         }
     }
 

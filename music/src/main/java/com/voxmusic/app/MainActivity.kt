@@ -124,6 +124,7 @@ class MainActivity : ComponentActivity() {
                     }
 
                     Box(Modifier.fillMaxSize().appMainBackground().imePadding()) {
+                        androidx.compose.runtime.key(navStack.lastIndex) {
                         when (val screen = currentScreen) {
                             MusicScreen.Home -> MusicTabScreen(
                                 vm = vm,
@@ -178,6 +179,7 @@ class MainActivity : ComponentActivity() {
                                 onOpenPlaylist = { id -> push(MusicScreen.PlaylistDetail(id)) },
                                 onOpenHistory = { push(MusicScreen.History) },
                             )
+                        }
                         }
 
                         // 二级子页面底部也显示迷你播放条

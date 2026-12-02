@@ -353,14 +353,14 @@ fun ServerDetailScreen(
     val server = state.servers.firstOrNull { it.id == serverId } ?: lib.server(serverId)
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var item by remember { mutableStateOf<ServerItem?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var reload by remember { mutableIntStateOf(0) }
+    var item by remember(serverId, ratingKey) { mutableStateOf<ServerItem?>(null) }
+    var error by remember(serverId, ratingKey) { mutableStateOf<String?>(null) }
+    var reload by remember(serverId, ratingKey) { mutableIntStateOf(0) }
     var reauth by remember { mutableStateOf(false) }
     /** 剧集的各季（季页面时是所属剧集的各季） */
-    var seasons by remember { mutableStateOf<List<ServerItem>>(emptyList()) }
-    var season by remember { mutableStateOf<String?>(null) }
-    var episodes by remember { mutableStateOf<List<ServerItem>?>(null) }
+    var seasons by remember(serverId, ratingKey) { mutableStateOf<List<ServerItem>>(emptyList()) }
+    var season by remember(serverId, ratingKey) { mutableStateOf<String?>(null) }
+    var episodes by remember(serverId, ratingKey) { mutableStateOf<List<ServerItem>?>(null) }
 
     LaunchedEffect(serverId, server?.extra, server?.baseUrl, ratingKey, reload) {
         error = null

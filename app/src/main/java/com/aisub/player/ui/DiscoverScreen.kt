@@ -1539,6 +1539,7 @@ fun DiscoverDetailScreen(
             )
         },
     ) {
+        androidx.compose.runtime.key(item.id) {
         Column(
             Modifier
                 .fillMaxSize()
@@ -1790,6 +1791,7 @@ fun DiscoverDetailScreen(
                 onOpenSettings = onOpenSettings,
                 onSelectWork = onSelectWork,
             )
+        }
         }
     }
 

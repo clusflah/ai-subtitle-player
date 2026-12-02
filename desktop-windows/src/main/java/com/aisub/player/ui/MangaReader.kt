@@ -65,7 +65,6 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -959,13 +958,16 @@ private fun MangaPageImage(
     val context = LocalContext.current
     var localRetry by remember { mutableIntStateOf(0) }
     // null：加载中；Result.failure：失败
-    val state by produceState<Result<ImageBitmap>?>(MangaImages.cached(page)?.let { Result.success(it) }, page, retryTick, localRetry) {
-        if (value?.isSuccess == true) return@produceState
-        value = null
+    var state by remember(page) {
+        mutableStateOf<Result<ImageBitmap>?>(MangaImages.cached(page)?.let { Result.success(it) })
+    }
+    LaunchedEffect(page, retryTick, localRetry) {
+        if (state?.isSuccess == true) return@LaunchedEffect
+        state = null
         var r = runCatching { MangaImages.load(context, page) }
         // 网络抖一下：自动再试一次
         if (r.isFailure) { delay(1_500); r = runCatching { MangaImages.load(context, page) } }
-        value = r
+        state = r
     }
     LaunchedEffect(state) {
         state?.onSuccess { onLoaded(index, it) }?.onFailure { onFailed(index) }
@@ -1063,7 +1065,8 @@ private fun ThumbnailPanel(pages: List<MangaPage>, current: Int, onPick: (Int) -
                     }
                     LazyVerticalGrid(GridCells.Adaptive(116.dp), state = grid, modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
                         itemsIndexed(pages, key = { i, _ -> i }) { i, p ->
-                            val thumb by produceState(MangaImages.cachedThumb(p), p) { if (value == null) value = MangaImages.thumb(context, p) }
+                            var thumb by remember(p) { mutableStateOf(MangaImages.cachedThumb(p)) }
+                            LaunchedEffect(p) { if (thumb == null) thumb = MangaImages.thumb(context, p) }
                             Column(
                                 Modifier.padding(4.dp)
                                     .then(if (i == current) Modifier.focusRequester(focus) else Modifier)

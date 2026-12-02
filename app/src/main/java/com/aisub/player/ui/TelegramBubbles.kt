@@ -302,7 +302,8 @@ private fun Footer(text: String, color: Color, modifier: Modifier) {
 @Composable
 private fun MediaThumb(v: TgVideo, width: Int, height: Int, watched: Pair<Long, Long>?) {
     val mini = remember(v.messageId) { v.mini?.let { BitmapFactory.decodeByteArray(it, 0, it.size)?.asImageBitmap() } }
-    val thumb by produceState<ImageBitmap?>(null, v.messageId) {
+    val thumb by produceState<ImageBitmap?>(null, v.messageId, v.thumb) {
+        value = null
         val file = v.thumb ?: return@produceState
         value = withContext(Dispatchers.IO) {
             runCatching { Telegram.thumbnailPath(file)?.let { BitmapFactory.decodeFile(it)?.asImageBitmap() } }.getOrNull()
@@ -342,7 +343,8 @@ private fun MediaThumb(v: TgVideo, width: Int, height: Int, watched: Pair<Long, 
 @Composable
 private fun SenderAvatar(s: TgSender, names: List<Color>) {
     val mini = remember(s.id) { s.photoMini?.let { BitmapFactory.decodeByteArray(it, 0, it.size)?.asImageBitmap() } }
-    val photo by produceState<ImageBitmap?>(null, s.id) {
+    val photo by produceState<ImageBitmap?>(null, s.id, s.photo) {
+        value = null
         val file = s.photo ?: return@produceState
         value = withContext(Dispatchers.IO) {
             runCatching { Telegram.thumbnailPath(file)?.let { BitmapFactory.decodeFile(it)?.asImageBitmap() } }.getOrNull()

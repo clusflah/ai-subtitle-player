@@ -67,7 +67,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -1452,12 +1451,15 @@ private fun ReadingTile(r: ReadingItem) {
 @Composable
 private fun ReadingThumbnail(page: com.aisub.player.manga.MangaPage?, sourceUrl: String?, book: Boolean, modifier: Modifier = Modifier) {
     val context = LocalContext.current
-    val image by produceState<ImageBitmap?>(page?.let { com.aisub.player.manga.MangaImages.cachedThumb(it) }, page, sourceUrl, book) {
+    var image by remember(page, sourceUrl, book) {
+        mutableStateOf(page?.let { com.aisub.player.manga.MangaImages.cachedThumb(it) })
+    }
+    LaunchedEffect(page, sourceUrl, book) {
         val cover = page ?: sourceUrl?.let { url ->
             if (book) com.aisub.player.book.Ebooks.coverPage(context, url)
             else runCatching { com.aisub.player.manga.MangaArchive.pages(context, url).firstOrNull() }.getOrNull()
         }
-        if (cover != null && value == null) value = com.aisub.player.manga.MangaImages.thumb(context, cover)
+        if (cover != null && image == null) image = com.aisub.player.manga.MangaImages.thumb(context, cover)
     }
     Box(modifier.background(MaterialTheme.colorScheme.surfaceContainerHigh), contentAlignment = Alignment.Center) {
         val thumb = image
@@ -1474,11 +1476,11 @@ private fun ResumeTile(item: HistoryItem, settings: com.aisub.player.AppSettings
     val online = remember(item.entry.uri, settings.metaOnline, com.aisub.player.meta.MetaRepository.disabledVersion) {
         com.aisub.player.meta.MetaRepository.onlineAllowed(context, settings, item.entry.uri)
     }
-    val cover by produceState(
-        if (online) com.aisub.player.meta.VideoCovers.saved(context, item.entry.uri)?.ifEmpty { null } else null,
-        item.entry.uri, online,
-    ) {
-        if (value == null && online) value = com.aisub.player.meta.VideoCovers.find(context, settings, item.entry)
+    var cover by remember(item.entry.uri, online) {
+        mutableStateOf(if (online) com.aisub.player.meta.VideoCovers.saved(context, item.entry.uri)?.ifEmpty { null } else null)
+    }
+    LaunchedEffect(item.entry.uri, online) {
+        if (cover == null && online) cover = com.aisub.player.meta.VideoCovers.find(context, settings, item.entry)
     }
     var coverFailed by remember(cover) { mutableStateOf(false) }
     Column(Modifier.width(180.dp).tvFocusRing(MaterialTheme.shapes.medium, scale = true).clip(MaterialTheme.shapes.medium).clickable(onClick = onClick)) {

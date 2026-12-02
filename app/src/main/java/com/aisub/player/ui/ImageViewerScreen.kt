@@ -27,10 +27,10 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -123,8 +123,11 @@ fun ImageViewerScreen(
 private fun ZoomableImage(url: String?, onTap: () -> Unit) {
     val context = LocalContext.current
     // first：是否加载完成；second：图片（失败为 null）
-    val state by produceState<Pair<Boolean, ImageBitmap?>>(false to url?.let { ImageLoader.cached(it, FULL_SIZE) }, url) {
-        value = true to (value.second ?: url?.let { ImageLoader.load(context, it, FULL_SIZE) })
+    var state by remember(url) {
+        mutableStateOf(false to url?.let { ImageLoader.cached(it, FULL_SIZE) })
+    }
+    LaunchedEffect(url) {
+        state = true to (state.second ?: url?.let { ImageLoader.load(context, it, FULL_SIZE) })
     }
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }

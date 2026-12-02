@@ -48,7 +48,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -667,8 +666,9 @@ private fun TocDialog(chapters: List<BookChapter>, volumes: List<com.aisub.playe
 private fun BookImage(url: String, entry: String, modifier: Modifier) {
     val context = LocalContext.current
     val page = remember(url, entry) { MangaPage(url, entry = entry) }
-    val bmp by produceState<ImageBitmap?>(MangaImages.cached(page), page) {
-        if (value == null) value = runCatching { MangaImages.load(context, page) }.getOrNull()
+    var bmp by remember(page) { mutableStateOf(MangaImages.cached(page)) }
+    LaunchedEffect(page) {
+        if (bmp == null) bmp = runCatching { MangaImages.load(context, page) }.getOrNull()
     }
     val b = bmp
     if (b == null) Box(modifier.height(120.dp)) else Image(b, null, modifier, contentScale = ContentScale.FillWidth)

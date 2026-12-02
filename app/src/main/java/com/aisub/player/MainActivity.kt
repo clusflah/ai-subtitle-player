@@ -188,6 +188,7 @@ class MainActivity : ComponentActivity() {
                    // 电视：播放页以外留出安全边距（部分电视有过扫描，贴边的内容会被切掉）
                    val tvSafe = if (LocalTv.current && nav.current != Screen.Player) Modifier.padding(horizontal = 40.dp, vertical = 20.dp) else Modifier
                    Box(Modifier.weight(1f).then(tvSafe)) {
+                    androidx.compose.runtime.key(nav.stack.lastIndex) {
                     when (val screen = nav.current) {
                         Screen.Home -> HomeScreen(lib, main, nav, onRequestPermission = { permissionLauncher.launch(mediaPermissions) },
                             onRequestImagePermission = { imagePermissionLauncher.launch(imagePermission) })
@@ -415,6 +416,7 @@ class MainActivity : ComponentActivity() {
                             },
                             openMagnet = { mag -> com.aisub.player.meta.MagnetLaunch.pending = mag },
                         )
+                    }
                     }
                    }
                     // 音乐在播放页外继续放时，页面底部的「正在播放」小条（占自己的位置，不盖住列表），点它回到播放页。

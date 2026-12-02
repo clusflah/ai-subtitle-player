@@ -229,6 +229,7 @@ fun MusicTabScreen(
         }
     }
     val standbyCover by produceState<Bitmap?>(null, standbyEntry?.uri) {
+        value = null
         val u = standbyEntry?.uri ?: return@produceState
         value = withContext(Dispatchers.IO) {
             runCatching { MusicFeatures.thumbnail(context, u, 600) }.getOrNull()

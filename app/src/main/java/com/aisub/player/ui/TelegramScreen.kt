@@ -695,7 +695,8 @@ private fun ChatRow(
 @Composable
 private fun ChatAvatar(c: TgChat, size: Dp = 48.dp) {
     val mini = remember(c.id) { c.photoMini?.let { BitmapFactory.decodeByteArray(it, 0, it.size)?.asImageBitmap() } }
-    val photo by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, c.id) {
+    val photo by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, c.id, c.photo) {
+        value = null
         val file = c.photo ?: return@produceState
         value = withContext(Dispatchers.IO) {
             runCatching { Telegram.thumbnailPath(file)?.let { BitmapFactory.decodeFile(it)?.asImageBitmap() } }.getOrNull()
@@ -1367,7 +1368,8 @@ private fun VideoRow(
 ) {
     // 先显示模糊的小图，缩略图下好了换清楚的
     val mini = remember(v.messageId) { v.mini?.let { BitmapFactory.decodeByteArray(it, 0, it.size)?.asImageBitmap() } }
-    val thumb by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, v.messageId) {
+    val thumb by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, v.messageId, v.thumb) {
+        value = null
         val file = v.thumb ?: return@produceState
         value = withContext(Dispatchers.IO) {
             runCatching { Telegram.thumbnailPath(file)?.let { BitmapFactory.decodeFile(it)?.asImageBitmap() } }.getOrNull()

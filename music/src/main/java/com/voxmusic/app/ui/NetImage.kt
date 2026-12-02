@@ -16,8 +16,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.produceState
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
@@ -265,9 +268,12 @@ fun NetImage(
     onError: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
-    val image by produceState(url?.let { ImageLoader.cached(it, maxSize) }, url, maxSize) {
-        if (url != null && value == null) value = ImageLoader.load(context, url, maxSize)
-        if (value == null) onError?.invoke()
+    var image by remember(url, maxSize) {
+        mutableStateOf(url?.let { ImageLoader.cached(it, maxSize) })
+    }
+    LaunchedEffect(url, maxSize) {
+        if (url != null && image == null) image = ImageLoader.load(context, url, maxSize)
+        if (image == null) onError?.invoke()
     }
     Box(if (background) modifier.background(MaterialTheme.colorScheme.surfaceVariant) else modifier, contentAlignment = Alignment.Center) {
         val img = image

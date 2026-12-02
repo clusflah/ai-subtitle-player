@@ -181,7 +181,8 @@ fun MusicTabScreen(
     val standbyEntry = remember(cachedServiceTracks, recentHistory) {
         cachedServiceTracks.firstOrNull() ?: recentHistory?.entry
     }
-    val standbyCover by produceState<Bitmap?>(null, standbyEntry?.uri) {
+    val standbyCover by produceState<Bitmap?>(null, standbyEntry?.uri, standbyEntry?.coverUrl) {
+        value = null
         val e = standbyEntry ?: return@produceState
         value = withContext(Dispatchers.IO) {
             runCatching { MusicFeatures.thumbnail(context, e.uri, 600, e.coverUrl) }.getOrNull()
