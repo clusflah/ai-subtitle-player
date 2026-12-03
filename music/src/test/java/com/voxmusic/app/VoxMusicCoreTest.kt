@@ -1064,4 +1064,75 @@ class VoxMusicCoreTest {
             ),
         )
     }
+
+    @Test
+    fun similarRadioInterleaveAndQueueTruncationAndAppleMusicBackdropWork() {
+        // 1. 开启相似推荐时截断当前播放曲目之后的旧列表，保留已播与当前曲目不断流
+        val oldQueue = List(6) { i -> MediaEntry("spotify://track/$i", "Song $i") }
+        val truncated = MusicViewModel.truncateQueueAfterIndex(oldQueue, currentIndex = 2)
+        assertEquals(listOf("spotify://track/0", "spotify://track/1", "spotify://track/2"), truncated.map { it.uri })
+        assertEquals(oldQueue, MusicViewModel.truncateQueueAfterIndex(oldQueue, currentIndex = 5))
+
+        // 2. 无限相似电台打散同歌手扎堆，避免连续播放同一位歌手的全部作品
+        val rawCandidates = listOf(
+            DiscoverItem(id = "1", title = "A1", artist = "于冬然"),
+            DiscoverItem(id = "2", title = "A2", artist = "于冬然"),
+            DiscoverItem(id = "3", title = "A3", artist = "于冬然"),
+            DiscoverItem(id = "4", title = "B1", artist = "队长"),
+            DiscoverItem(id = "5", title = "C1", artist = "颜人中"),
+            DiscoverItem(id = "6", title = "D1", artist = "郑润泽"),
+        )
+        val interleaved = com.voxmusic.app.meta.MusicRecommendationEngine.interleaveArtistsForRadio(
+            candidates = rawCandidates,
+            seedArtist = "于冬然",
+            limit = 5,
+        )
+        assertEquals(5, interleaved.size)
+        // 第一首不应紧接同歌手，且相邻两首尽量不重歌手
+        assertEquals("队长", interleaved[0].artist)
+        for (i in 1 until interleaved.size) {
+            if (interleaved[i].artist == interleaved[i - 1].artist) {
+                throw AssertionError("Expected non-consecutive artists when alternatives exist: ${interleaved.map { it.artist }}")
+            }
+        }
+
+        // 3. 流媒体缩略图自动升级高清封面供全出血沉浸封面展示
+        assertEquals(
+            "https://is1-ssl.mzstatic.com/image/thumb/Music126/v4/ab/cd/300x300bb.jpg".replace("300x300bb", "1000x1000bb"),
+            com.voxmusic.app.music.MusicFeatures.upgradeCoverUrlForHd(
+                "https://is1-ssl.mzstatic.com/image/thumb/Music126/v4/ab/cd/300x300bb.jpg",
+            ),
+        )
+        assertEquals(
+            "https://i.scdn.co/image/ab67616d0000b273abcdef123456",
+            com.voxmusic.app.music.MusicFeatures.upgradeCoverUrlForHd(
+                "https://i.scdn.co/image/ab67616d00001e02abcdef123456",
+            ),
+        )
+        assertEquals(
+            "https://p2.music.126.net/xyz/cover.jpg?param=800y800",
+            com.voxmusic.app.music.MusicFeatures.upgradeCoverUrlForHd(
+                "https://p2.music.126.net/xyz/cover.jpg?param=200y200",
+            ),
+        )
+
+        // 4. Apple Music 流体模糊像素调优：纯白封面也会压回沉浸明度区间，保证白色歌词与控件清晰可读
+        val brightPixels = IntArray(16 * 16) { idx -> if (idx % 2 == 0) 0xFFFFFFFF.toInt() else 0xFFFF3B30.toInt() }
+        val blurred = com.voxmusic.app.ui.AmbientPalettes.blurAndTunePixels(brightPixels, 16, 16, radius = 3)
+        assertEquals(256, blurred.size)
+        val center = blurred[8 * 16 + 8]
+        val cr = ((center ushr 16) and 0xFF) / 255f
+        val cg = ((center ushr 8) and 0xFF) / 255f
+        val cb = (center and 0xFF) / 255f
+        val centerL = (maxOf(cr, cg, cb) + minOf(cr, cg, cb)) / 2f
+        assertTrue("Expected fluid backdrop luminance in [0.12, 0.58], got $centerL", centerL in 0.12f..0.58f)
+
+        // 5. 歌曲沉浸态与浅色浏览页的语义色板插值连续过渡
+        val lightBrowse = com.voxmusic.app.ui.playerSurfaceTokens(isDark = false)
+        val songTokens = com.voxmusic.app.ui.lerpPlayerSurfaceTokens(lightBrowse, com.voxmusic.app.ui.ImmersiveAppleMusicTokens, 1f)
+        val browseOnly = com.voxmusic.app.ui.lerpPlayerSurfaceTokens(lightBrowse, com.voxmusic.app.ui.ImmersiveAppleMusicTokens, 0f)
+        assertEquals(true, songTokens.isDark)
+        assertEquals(androidx.compose.ui.graphics.Color.White, songTokens.inkPrimary)
+        assertEquals(false, browseOnly.isDark)
+    }
 }

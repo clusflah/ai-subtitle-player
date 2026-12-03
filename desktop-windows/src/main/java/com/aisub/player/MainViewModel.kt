@@ -161,8 +161,9 @@ data class UiState(
     val hasOriginalSubtitleBackup: Boolean = false,
     /** 当前视频/直播实际生效的内核选项（AUTO / MEDIA3 / MPV / VLC） */
     val selectedKernel: PlayerKernel = PlayerKernel.AUTO,
-    /** 是否开启音乐「无限随机」模式（队列临近播完或切下一首时自动补充相似与热歌） */
+    /** 是否开启音乐「无限相似推荐」模式（点击相似推荐后自动无限续播当前歌曲的相似曲目） */
     val infiniteShuffle: Boolean = false,
+    val similarRecommending: Boolean = false,
     /** 播放模式与播放队列变更代次（驱动播放页控制栏与队列抽屉实时同步刷新） */
     val playModeVersion: Int = 0,
     val queueVersion: Int = 0,
@@ -3358,10 +3359,40 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(queueVersion = it.queueVersion + 1) }
     }
 
-    /** 切换音乐播放模式（顺序 / 列表循环 / 单曲循环 / 随机播放 / 无限随机），同步各内核与队列抽屉状态。 */
+    fun toggleSimilarRecommend(forceRefreshCurrent: Boolean = false): Boolean {
+        val turningOn = !_state.value.infiniteShuffle || forceRefreshCurrent
+        if (turningOn) {
+            pendingJumpAfterReplenish = false
+            infiniteReplenishJob?.cancel()
+            truncateUpcomingMusicTail()
+            applyMusicPlayMode(infiniteShuffle = true, shuffleEnabled = false, repeatMode = Player.REPEAT_MODE_OFF)
+            return true
+        } else {
+            applyMusicPlayMode(infiniteShuffle = false, shuffleEnabled = false, repeatMode = Player.REPEAT_MODE_ALL)
+            return false
+        }
+    }
+
+    private fun truncateUpcomingMusicTail() {
+        val cur = _state.value.current?.takeIf { it.isMusic } ?: return
+        if (queue.size <= 1) return
+        val curIdx = queue.indexOfFirst { it.uri == cur.uri }.takeIf { it >= 0 } ?: return
+        if (curIdx >= queue.lastIndex) return
+        val oldSize = queue.size
+        queue = queue.subList(0, curIdx + 1).toList()
+        if (!usingExternalKernel && exoPlayer.mediaItemCount > curIdx + 1) {
+            for (idx in (minOf(oldSize, exoPlayer.mediaItemCount) - 1) downTo (curIdx + 1)) {
+                exoPlayer.removeMediaItem(idx)
+            }
+        }
+        _state.update { it.copy(queueVersion = it.queueVersion + 1) }
+    }
+
+    /** 切换音乐播放模式（顺序 / 列表循环 / 单曲循环 / 随机播放 / 相似推荐），同步各内核与队列抽屉状态。 */
     fun applyMusicPlayMode(infiniteShuffle: Boolean, shuffleEnabled: Boolean, repeatMode: Int) {
-        val effectiveShuffle = shuffleEnabled || infiniteShuffle
-        val effectiveRepeat = if (infiniteShuffle) Player.REPEAT_MODE_ALL else repeatMode
+        val wasInfinite = _state.value.infiniteShuffle
+        val effectiveShuffle = if (infiniteShuffle) false else shuffleEnabled
+        val effectiveRepeat = if (infiniteShuffle) Player.REPEAT_MODE_OFF else repeatMode
         player.shuffleModeEnabled = effectiveShuffle
         player.repeatMode = effectiveRepeat
         if (_state.value.current?.let { !it.isVideo && !it.isLive } != false) {
@@ -3369,9 +3400,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             exoPlayer.repeatMode = effectiveRepeat
         }
         playbackPrefs.edit().putBoolean("infinite_shuffle", infiniteShuffle).apply()
+        if (infiniteShuffle && !wasInfinite) {
+            truncateUpcomingMusicTail()
+        }
         _state.update {
             it.copy(
                 infiniteShuffle = infiniteShuffle,
+                similarRecommending = if (infiniteShuffle) it.similarRecommending else false,
                 playModeVersion = it.playModeVersion + 1,
             )
         }
@@ -3438,23 +3473,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun jumpToNextInfiniteCandidate(currentUri: String?) {
+        val curIdx = queue.indexOfFirst { it.uri == currentUri }
+        val nextSequential = if (curIdx >= 0) {
+            ((curIdx + 1) until queue.size).firstOrNull { idx ->
+                val cand = queue[idx]
+                cand.isMusic && cand.uri != currentUri
+            }
+        } else null
+        if (nextSequential != null) {
+            jumpToMusicTrackStart(nextSequential)
+            return
+        }
         val unplayed = queue.indices.filter { idx ->
             val cand = queue[idx]
             cand.isMusic && cand.uri != currentUri && cand.uri !in infinitePlayedUris
         }
         if (unplayed.isNotEmpty()) {
-            jumpToMusicTrackStart(unplayed.random())
+            jumpToMusicTrackStart(unplayed.first())
             return
-        }
-        if (queue.size > 1) {
-            infinitePlayedUris.clear()
-            if (!currentUri.isNullOrEmpty()) infinitePlayedUris.add(currentUri)
-            val curIdx = queue.indexOfFirst { it.uri == currentUri }
-            val fallback = queue.indices.filter { it != curIdx && queue[it].isMusic }
-            if (fallback.isNotEmpty()) {
-                jumpToMusicTrackStart(fallback.random())
-                return
-            }
         }
         if (queue.isNotEmpty()) {
             player.seekTo(0)
@@ -3468,8 +3504,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     ) {
         if (!_state.value.infiniteShuffle) return
         val cur = _state.value.current?.takeIf { it.isMusic } ?: return
-        val unplayedCount = queue.count { it.isMusic && it.uri != cur.uri && it.uri !in infinitePlayedUris }
-        if (!playFirstAppended && !(forceIfSingle && queue.size <= 2) && unplayedCount > 4) return
+        val curIdx = queue.indexOfFirst { it.uri == cur.uri }.coerceAtLeast(0)
+        val upcomingCount = (queue.size - 1 - curIdx).coerceAtLeast(0)
+        if (!playFirstAppended && !forceIfSingle && upcomingCount > 4) return
         if (playFirstAppended) pendingJumpAfterReplenish = true
         if (infiniteReplenishJob?.isActive == true) return
 
@@ -3477,29 +3514,35 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val snapshotPlayedUris = HashSet(infinitePlayedUris)
         val (seedTitle, seedArtist, _) = extractMusicTitleArtist(cur)
 
+        _state.update { it.copy(similarRecommending = true) }
         infiniteReplenishJob = viewModelScope.launch {
-            val fetched = withContext(Dispatchers.IO) {
-                runCatching {
-                    fetchInfiniteShuffleCandidates(
-                        seedEntry = cur,
-                        seedTitle = seedTitle,
-                        seedArtist = seedArtist,
-                        existingQueue = snapshotQueue,
-                        playedUris = snapshotPlayedUris,
-                    )
-                }.getOrDefault(emptyList())
-            }
-            if (!_state.value.infiniteShuffle) {
+            try {
+                val fetched = withContext(Dispatchers.IO) {
+                    runCatching {
+                        fetchInfiniteShuffleCandidates(
+                            seedEntry = cur,
+                            seedTitle = seedTitle,
+                            seedArtist = seedArtist,
+                            existingQueue = snapshotQueue,
+                            playedUris = snapshotPlayedUris,
+                        )
+                    }.getOrDefault(emptyList())
+                }
+                if (!_state.value.infiniteShuffle) {
+                    pendingJumpAfterReplenish = false
+                    return@launch
+                }
+                val activeCur = _state.value.current?.takeIf { it.isMusic }
+                if (activeCur != null) {
+                    appendEntriesToQueue(fetched)
+                }
+                if (pendingJumpAfterReplenish) {
+                    pendingJumpAfterReplenish = false
+                    jumpToNextInfiniteCandidate(_state.value.current?.uri)
+                }
+            } finally {
                 pendingJumpAfterReplenish = false
-                return@launch
-            }
-            val activeCur = _state.value.current?.takeIf { it.isMusic }
-            if (activeCur != null) {
-                appendEntriesToQueue(fetched)
-            }
-            if (pendingJumpAfterReplenish) {
-                pendingJumpAfterReplenish = false
-                jumpToNextInfiniteCandidate(_state.value.current?.uri)
+                _state.update { it.copy(similarRecommending = false) }
             }
         }
     }
@@ -3616,12 +3659,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         if (next && _state.value.infiniteShuffle && _state.value.current?.isMusic == true) {
             val curUri = _state.value.current?.uri
-            val unplayed = queue.indices.filter { idx ->
-                val cand = queue[idx]
-                cand.isMusic && cand.uri != curUri && cand.uri !in infinitePlayedUris
-            }
-            if (unplayed.isNotEmpty()) {
-                jumpToMusicTrackStart(unplayed.random())
+            val curIdx = queue.indexOfFirst { it.uri == curUri }
+            val nextIdx = if (curIdx >= 0) ((curIdx + 1) until queue.size).firstOrNull { queue[it].isMusic } else null
+            if (nextIdx != null) {
+                jumpToMusicTrackStart(nextIdx)
                 replenishInfiniteShuffleIfNeeded()
             } else {
                 replenishInfiniteShuffleIfNeeded(forceIfSingle = true, playFirstAppended = true)

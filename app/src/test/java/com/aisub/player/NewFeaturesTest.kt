@@ -436,4 +436,34 @@ class NewFeaturesTest {
         )
         assertTrue(com.aisub.player.music.MusicLookup.fallbackScore(realNetease, splitTags) >= 5)
     }
+
+    @Test
+    fun similarRadioAndAppleMusicFluidBackdropHelpersWork() {
+        val rawCandidates = listOf(
+            com.aisub.player.meta.DiscoverItem(id = "1", kind = "music", title = "A1", originalTitle = "于冬然", year = null, overview = "", artist = "于冬然"),
+            com.aisub.player.meta.DiscoverItem(id = "2", kind = "music", title = "A2", originalTitle = "于冬然", year = null, overview = "", artist = "于冬然"),
+            com.aisub.player.meta.DiscoverItem(id = "3", kind = "music", title = "B1", originalTitle = "队长", year = null, overview = "", artist = "队长"),
+            com.aisub.player.meta.DiscoverItem(id = "4", kind = "music", title = "C1", originalTitle = "颜人中", year = null, overview = "", artist = "颜人中"),
+        )
+        val interleaved = com.aisub.player.meta.MusicRecommendationEngine.interleaveArtistsForRadio(
+            candidates = rawCandidates,
+            seedArtist = "于冬然",
+            limit = 4,
+        )
+        assertEquals("队长", interleaved.first().artist)
+
+        assertEquals(
+            "https://y.gtimg.cn/music/photo_new/T002R800x800M000001abc.jpg",
+            com.aisub.player.music.MusicFeatures.upgradeCoverUrlForHd(
+                "https://y.gtimg.cn/music/photo_new/T002R300x300M000001abc.jpg",
+            ),
+        )
+
+        val pixels = IntArray(12 * 12) { 0xFFFFFFFF.toInt() }
+        val blurred = com.aisub.player.ui.AmbientPalettes.blurAndTunePixels(pixels, 12, 12, radius = 2)
+        assertEquals(144, blurred.size)
+        val p = blurred[6 * 12 + 6]
+        val r = ((p ushr 16) and 0xFF) / 255f
+        assertTrue("Pure white cover should be compressed into legible immersive luminance, got $r", r in 0.40f..0.60f)
+    }
 }

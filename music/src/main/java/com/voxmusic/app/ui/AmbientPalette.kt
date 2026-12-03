@@ -10,6 +10,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -254,6 +255,117 @@ object AmbientPalettes {
             extractFromPixels(pixels, dark = dark, fallback = fallback)
         }.getOrDefault(fallback)
     }
+
+    /**
+     * 仿 Apple Music 流体色彩调优 + 3 遍对称高斯级盒式模糊（纯算法，无平台依赖）：
+     * 适度提升封面色彩饱和度并将过曝高光收敛至沉浸区间，使多层旋转晕染既浓郁饱满又始终保证白色控件与歌词清晰可读。
+     */
+    internal fun blurAndTunePixels(
+        src: IntArray,
+        width: Int,
+        height: Int,
+        radius: Int = 9,
+    ): IntArray {
+        if (width <= 0 || height <= 0 || src.size < width * height) return IntArray(0)
+        val n = width * height
+        val bufA = IntArray(n)
+        val bufB = IntArray(n)
+        for (i in 0 until n) {
+            val p = src[i]
+            val rf = ((p ushr 16) and 0xFF) / 255f
+            val gf = ((p ushr 8) and 0xFF) / 255f
+            val bf = (p and 0xFF) / 255f
+            val maxC = max(rf, max(gf, bf))
+            val minC = min(rf, min(gf, bf))
+            val delta = maxC - minC
+            val l = (maxC + minC) / 2f
+            val s = if (delta == 0f) 0f else delta / (1f - abs(2f * l - 1f))
+            val h = when {
+                delta == 0f -> 0f
+                maxC == rf -> 60f * (((gf - bf) / delta) % 6f)
+                maxC == gf -> 60f * (((bf - rf) / delta) + 2f)
+                else -> 60f * (((rf - gf) / delta) + 4f)
+            }.let { if (it < 0f) it + 360f else it }
+
+            val tunedS = if (s < 0.04f) s else (s * 1.32f + 0.06f).coerceIn(0.14f, 0.86f)
+            val tunedL = (0.12f + l * 0.44f).coerceIn(0.12f, 0.56f)
+            bufA[i] = hslToColor(h, tunedS, tunedL).toArgb()
+        }
+        val safeR = radius.coerceIn(1, max(1, min(width, height) / 2))
+        repeat(3) {
+            boxBlurHorizontal(bufA, bufB, width, height, safeR)
+            boxBlurVertical(bufB, bufA, width, height, safeR)
+        }
+        return bufA
+    }
+
+    private fun boxBlurHorizontal(src: IntArray, dst: IntArray, w: Int, h: Int, r: Int) {
+        val div = 2 * r + 1
+        for (y in 0 until h) {
+            val row = y * w
+            var sumR = 0
+            var sumG = 0
+            var sumB = 0
+            for (k in -r..r) {
+                val p = src[row + k.coerceIn(0, w - 1)]
+                sumR += (p ushr 16) and 0xFF
+                sumG += (p ushr 8) and 0xFF
+                sumB += p and 0xFF
+            }
+            for (x in 0 until w) {
+                dst[row + x] = (0xFF shl 24) or ((sumR / div) shl 16) or ((sumG / div) shl 8) or (sumB / div)
+                val remP = src[row + (x - r).coerceIn(0, w - 1)]
+                val addP = src[row + (x + r + 1).coerceIn(0, w - 1)]
+                sumR += ((addP ushr 16) and 0xFF) - ((remP ushr 16) and 0xFF)
+                sumG += ((addP ushr 8) and 0xFF) - ((remP ushr 8) and 0xFF)
+                sumB += (addP and 0xFF) - (remP and 0xFF)
+            }
+        }
+    }
+
+    private fun boxBlurVertical(src: IntArray, dst: IntArray, w: Int, h: Int, r: Int) {
+        val div = 2 * r + 1
+        for (x in 0 until w) {
+            var sumR = 0
+            var sumG = 0
+            var sumB = 0
+            for (k in -r..r) {
+                val p = src[k.coerceIn(0, h - 1) * w + x]
+                sumR += (p ushr 16) and 0xFF
+                sumG += (p ushr 8) and 0xFF
+                sumB += p and 0xFF
+            }
+            for (y in 0 until h) {
+                dst[y * w + x] = (0xFF shl 24) or ((sumR / div) shl 16) or ((sumG / div) shl 8) or (sumB / div)
+                val remP = src[(y - r).coerceIn(0, h - 1) * w + x]
+                val addP = src[(y + r + 1).coerceIn(0, h - 1) * w + x]
+                sumR += ((addP ushr 16) and 0xFF) - ((remP ushr 16) and 0xFF)
+                sumG += ((addP ushr 8) and 0xFF) - ((remP ushr 8) and 0xFF)
+                sumB += (addP and 0xFF) - (remP and 0xFF)
+            }
+        }
+    }
+
+    /**
+     * 从封面位图构建仿 Apple Music 流体动态背景贴图（64x64 色彩调优高阶模糊贴图，全系统版本零色带流畅渲染）。
+     */
+    fun buildFluidBackdropBitmap(bmp: Bitmap?, size: Int = 64, radius: Int = 9): Bitmap? {
+        if (bmp == null || bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) return null
+        return runCatching {
+            val safeBmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && bmp.config == Bitmap.Config.HARDWARE) {
+                bmp.copy(Bitmap.Config.ARGB_8888, false) ?: return null
+            } else {
+                bmp
+            }
+            val scaled = Bitmap.createScaledBitmap(safeBmp, size, size, true)
+            val pixels = IntArray(size * size)
+            scaled.getPixels(pixels, 0, size, 0, 0, size, size)
+            if (scaled !== safeBmp) scaled.recycle()
+            if (safeBmp !== bmp) safeBmp.recycle()
+            val blurred = blurAndTunePixels(pixels, size, size, radius)
+            Bitmap.createBitmap(blurred, size, size, Bitmap.Config.ARGB_8888)
+        }.getOrNull()
+    }
 }
 
 /**
@@ -325,8 +437,63 @@ private val LightPlayerSurfaceTokens = PlayerSurfaceTokens(
     lyricGlowColor = Color(0x2814171F),
 )
 
+val ImmersiveAppleMusicTokens = PlayerSurfaceTokens(
+    isDark = true,
+    baseBg = Color(0xFF0E1016),
+    inkPrimary = Color.White,
+    inkSecondary = Color(0xBAFFFFFF),
+    inkMuted = Color(0x80FFFFFF),
+    pillBg = Color(0x22FFFFFF),
+    pillSelectedBg = Color(0x36FFFFFF),
+    focusRing = Color.White,
+    playBtnBg = Color(0x24FFFFFF),
+    playBtnActiveBg = Color(0x30FFFFFF),
+    borderTop = Color(0x66FFFFFF),
+    borderMid = Color(0x22FFFFFF),
+    borderBottom = Color(0x12FFFFFF),
+    seekTrackBg = Color(0x30FFFFFF),
+    seekTrackDragBg = Color(0x48FFFFFF),
+    miniBarBg = Color(0xCC11151E),
+    miniBarShadowAmbient = Color(0x66000000),
+    miniBarShadowSpot = Color(0x88000000),
+    lyricGlowColor = Color(0x75FFFFFF),
+)
+
+val LocalPlayerSurfaceTokens = compositionLocalOf { DarkPlayerSurfaceTokens }
+
 fun playerSurfaceTokens(isDark: Boolean): PlayerSurfaceTokens =
     if (isDark) DarkPlayerSurfaceTokens else LightPlayerSurfaceTokens
+
+fun lerpPlayerSurfaceTokens(
+    start: PlayerSurfaceTokens,
+    stop: PlayerSurfaceTokens,
+    fraction: Float,
+): PlayerSurfaceTokens {
+    val t = fraction.coerceIn(0f, 1f)
+    if (t <= 0.001f) return start
+    if (t >= 0.999f) return stop
+    return PlayerSurfaceTokens(
+        isDark = if (t >= 0.5f) stop.isDark else start.isDark,
+        baseBg = lerp(start.baseBg, stop.baseBg, t),
+        inkPrimary = lerp(start.inkPrimary, stop.inkPrimary, t),
+        inkSecondary = lerp(start.inkSecondary, stop.inkSecondary, t),
+        inkMuted = lerp(start.inkMuted, stop.inkMuted, t),
+        pillBg = lerp(start.pillBg, stop.pillBg, t),
+        pillSelectedBg = lerp(start.pillSelectedBg, stop.pillSelectedBg, t),
+        focusRing = lerp(start.focusRing, stop.focusRing, t),
+        playBtnBg = lerp(start.playBtnBg, stop.playBtnBg, t),
+        playBtnActiveBg = lerp(start.playBtnActiveBg, stop.playBtnActiveBg, t),
+        borderTop = lerp(start.borderTop, stop.borderTop, t),
+        borderMid = lerp(start.borderMid, stop.borderMid, t),
+        borderBottom = lerp(start.borderBottom, stop.borderBottom, t),
+        seekTrackBg = lerp(start.seekTrackBg, stop.seekTrackBg, t),
+        seekTrackDragBg = lerp(start.seekTrackDragBg, stop.seekTrackDragBg, t),
+        miniBarBg = lerp(start.miniBarBg, stop.miniBarBg, t),
+        miniBarShadowAmbient = lerp(start.miniBarShadowAmbient, stop.miniBarShadowAmbient, t),
+        miniBarShadowSpot = lerp(start.miniBarShadowSpot, stop.miniBarShadowSpot, t),
+        lyricGlowColor = lerp(start.lyricGlowColor, stop.lyricGlowColor, t),
+    )
+}
 
 /**
  * 顶部与底部滚动渐隐遮罩（Edge Fade Mask）：

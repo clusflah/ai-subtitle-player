@@ -50,6 +50,7 @@ data class MusicUiState(
     val loopB: Long? = null,
     val playbackError: String? = null,
     val infiniteShuffle: Boolean = false,
+    val similarRecommending: Boolean = false,
     val playModeVersion: Int = 0,
     val queueVersion: Int = 0,
     val history: List<HistoryItem> = emptyList(),
@@ -72,6 +73,10 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
     val player: WebStreamingMusicPlayer = WebStreamingMusicPlayer(app) { uri, title, artist, album, durationMs, coverUrl ->
         music.onStreamingMetadataUpdated(uri, title, artist, album, durationMs, coverUrl)
         enrichQueueEntryMetadata(uri, durationMs, coverUrl)
+        if (_state.value.infiniteShuffle && _state.value.current?.uri == uri) {
+            recordSimilarTitleArtist(title, artist)
+            maybeRefillInfiniteShuffleQueue()
+        }
     }
 
     private val _playerFlow = MutableStateFlow<Player>(player)
@@ -98,6 +103,9 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
     private var queue: List<MediaEntry> = emptyList()
     private var sleepJob: Job? = null
     private var infiniteRefillJob: Job? = null
+    private var pendingAdvanceAfterSimilarRefill: Boolean = false
+    private val similarPlayedKeys = LinkedHashSet<String>()
+    private val similarPlayedTitlesNorm = LinkedHashSet<String>()
     private var playSessionStartMs: Long = 0L
     @Volatile
     private var cleared: Boolean = false
@@ -262,27 +270,96 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun restoreSavedPlayMode() {
-        val repeat = playbackPrefs.getInt("repeat_mode", Player.REPEAT_MODE_ALL)
-        val shuffle = playbackPrefs.getBoolean("shuffle_mode", false)
+        val inf = _state.value.infiniteShuffle
+        val repeat = if (inf) Player.REPEAT_MODE_OFF else playbackPrefs.getInt("repeat_mode", Player.REPEAT_MODE_ALL)
+        val shuffle = if (inf) false else playbackPrefs.getBoolean("shuffle_mode", false)
         player.repeatMode = repeat
         player.shuffleModeEnabled = shuffle
     }
 
+    /**
+     * 一键开启 / 关闭（或长按刷新）当前播放歌曲的「无限相似推荐」：
+     * 开启后立即截断旧队列后续无关曲目（不中断当前歌曲播放），马上追加当前歌曲的相似曲目，并在播放过程中持续无限续播。
+     */
+    fun toggleSimilarRecommend(forceRefreshCurrent: Boolean = false): Boolean {
+        val turningOn = !_state.value.infiniteShuffle || forceRefreshCurrent
+        if (turningOn) {
+            infiniteRefillJob?.cancel()
+            pendingAdvanceAfterSimilarRefill = false
+            truncateUpcomingQueueTail()
+            player.repeatMode = Player.REPEAT_MODE_OFF
+            player.shuffleModeEnabled = false
+            playbackPrefs.edit()
+                .putInt("repeat_mode", Player.REPEAT_MODE_OFF)
+                .putBoolean("shuffle_mode", false)
+                .putBoolean("infinite_shuffle", true)
+                .apply()
+            _state.value.current?.let(::recordSimilarEntry)
+            _state.update {
+                it.copy(
+                    infiniteShuffle = true,
+                    playModeVersion = it.playModeVersion + 1,
+                )
+            }
+            maybeRefillInfiniteShuffleQueue(forceImmediate = true)
+            return true
+        } else {
+            infiniteRefillJob?.cancel()
+            pendingAdvanceAfterSimilarRefill = false
+            playbackPrefs.edit()
+                .putBoolean("infinite_shuffle", false)
+                .apply()
+            _state.update {
+                it.copy(
+                    infiniteShuffle = false,
+                    similarRecommending = false,
+                    playModeVersion = it.playModeVersion + 1,
+                )
+            }
+            return false
+        }
+    }
+
     fun savePlayMode(repeatMode: Int, shuffleEnabled: Boolean, infiniteShuffle: Boolean) {
-        player.repeatMode = repeatMode
-        player.shuffleModeEnabled = shuffleEnabled
+        val wasInfinite = _state.value.infiniteShuffle
+        val effectiveRepeat = if (infiniteShuffle) Player.REPEAT_MODE_OFF else repeatMode
+        val effectiveShuffle = if (infiniteShuffle) false else shuffleEnabled
+        player.repeatMode = effectiveRepeat
+        player.shuffleModeEnabled = effectiveShuffle
         playbackPrefs.edit()
-            .putInt("repeat_mode", repeatMode)
-            .putBoolean("shuffle_mode", shuffleEnabled)
+            .putInt("repeat_mode", effectiveRepeat)
+            .putBoolean("shuffle_mode", effectiveShuffle)
             .putBoolean("infinite_shuffle", infiniteShuffle)
             .apply()
+        if (!infiniteShuffle) {
+            infiniteRefillJob?.cancel()
+            pendingAdvanceAfterSimilarRefill = false
+        } else if (!wasInfinite) {
+            truncateUpcomingQueueTail()
+            _state.value.current?.let(::recordSimilarEntry)
+        }
         _state.update {
             it.copy(
                 infiniteShuffle = infiniteShuffle,
+                similarRecommending = if (infiniteShuffle) it.similarRecommending else false,
                 playModeVersion = it.playModeVersion + 1,
             )
         }
-        if (infiniteShuffle) maybeRefillInfiniteShuffleQueue()
+        if (infiniteShuffle) maybeRefillInfiniteShuffleQueue(forceImmediate = !wasInfinite)
+    }
+
+    private fun truncateUpcomingQueueTail() {
+        val cur = _state.value.current ?: return
+        if (queue.size <= 1) return
+        val curIdx = resolveCurrentQueueIndex(cur)
+        if (curIdx !in queue.indices || curIdx >= queue.lastIndex) return
+        val oldSize = queue.size
+        queue = truncateQueueAfterIndex(queue, curIdx)
+        if (player.mediaItemCount > curIdx + 1) {
+            player.removeMediaItems(curIdx + 1, minOf(oldSize, player.mediaItemCount))
+        }
+        _state.update { it.copy(queueVersion = it.queueVersion + 1) }
+        store.savePlaybackSession(queue, curIdx, player.currentPosition.coerceAtLeast(0L))
     }
 
     fun resumeWidgetPlayback() {
@@ -414,6 +491,10 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
         if (queue.isEmpty()) return
         if (player.hasNextMediaItem()) {
             player.seekToNextMediaItem()
+        } else if (_state.value.infiniteShuffle) {
+            pendingAdvanceAfterSimilarRefill = true
+            maybeRefillInfiniteShuffleQueue(forceImmediate = true)
+            return
         } else if (queue.size > 1) {
             playQueueIndex((player.currentMediaItemIndex + 1) % queue.size)
         }
@@ -442,6 +523,7 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
     private fun onTrackActive(entry: MediaEntry, recordStart: Boolean, positionMs: Long = 0L) {
         _state.update { it.copy(current = entry, loopA = null, loopB = null) }
         music.onEntryChanged(entry)
+        if (_state.value.infiniteShuffle) recordSimilarEntry(entry)
         val safePos = positionMs.coerceAtLeast(0L)
         val idx = resolveCurrentQueueIndex(entry)
         store.savePlaybackProgress(entry, idx, safePos, durationMs = entry.durationMs)
@@ -601,46 +683,114 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    // ---------------- 无限随机自动续曲 ----------------
+    // ---------------- 无限相似推荐自动续曲 ----------------
 
-    private fun maybeRefillInfiniteShuffleQueue() {
+    private fun recordSimilarEntry(entry: MediaEntry) {
+        val meta = TrackMetadataRegistry.find(entry.uri)
+        val liveTags = if (_state.value.current?.uri == entry.uri) music.state.value.tags else null
+        val t = liveTags?.title?.takeIf { it.isNotBlank() } ?: meta?.title?.takeIf { it.isNotBlank() } ?: entry.displayTitle
+        val a = liveTags?.artist?.takeIf { it.isNotBlank() } ?: meta?.artist.orEmpty()
+        recordSimilarTitleArtist(t, a)
+    }
+
+    private fun recordSimilarTitleArtist(title: String, artist: String) {
+        val tNorm = MusicDiscoverRepository.normMusicText(title)
+        if (tNorm.isNotEmpty()) {
+            similarPlayedTitlesNorm.remove(tNorm)
+            similarPlayedTitlesNorm.add(tNorm)
+            while (similarPlayedTitlesNorm.size > 300) {
+                val first = similarPlayedTitlesNorm.iterator().next()
+                similarPlayedTitlesNorm.remove(first)
+            }
+        }
+        val key = MusicDiscoverRepository.songNormKey(title, artist)
+        if (key.isNotBlank() && key != "|") {
+            similarPlayedKeys.remove(key)
+            similarPlayedKeys.add(key)
+            while (similarPlayedKeys.size > 300) {
+                val first = similarPlayedKeys.iterator().next()
+                similarPlayedKeys.remove(first)
+            }
+        }
+    }
+
+    private fun maybeRefillInfiniteShuffleQueue(forceImmediate: Boolean = false) {
         if (!_state.value.infiniteShuffle) return
         if (infiniteRefillJob?.isActive == true) return
-        val remaining = queue.size - 1 - player.currentMediaItemIndex
-        if (remaining > 3) return
         val cur = _state.value.current ?: return
-        val service = WebMusicService.fromUri(cur.uri) ?: return
+        val curIdx = resolveCurrentQueueIndex(cur)
+        val remaining = queue.size - 1 - curIdx
+        if (!forceImmediate && remaining > 4) return
+        val service = WebMusicService.fromUri(cur.uri) ?: MusicSourceStore.active(getApplication())
         val meta = TrackMetadataRegistry.find(cur.uri)
         val tags = music.state.value.tags
+        val seedTitle = tags?.title?.takeIf { it.isNotBlank() } ?: meta?.title?.takeIf { it.isNotBlank() } ?: cur.displayTitle
+        val seedArtist = tags?.artist?.takeIf { it.isNotBlank() } ?: meta?.artist.orEmpty()
+        val seedAlbum = tags?.album?.takeIf { it.isNotBlank() } ?: meta?.album.orEmpty()
+        recordSimilarTitleArtist(seedTitle, seedArtist)
         val seedItem = DiscoverItem(
             id = "seed:${cur.uri.hashCode()}",
             kind = "music",
-            title = tags?.title ?: meta?.title ?: cur.displayTitle,
-            artist = tags?.artist ?: meta?.artist.orEmpty(),
-            album = tags?.album ?: meta?.album.orEmpty(),
+            title = seedTitle,
+            artist = seedArtist,
+            album = seedAlbum,
         )
+        val snapshotQueue = queue.toList()
+        val excludeKeys = HashSet(similarPlayedKeys)
+        val excludeTitles = HashSet(similarPlayedTitlesNorm)
+        for (q in snapshotQueue) {
+            val qm = TrackMetadataRegistry.find(q.uri)
+            val qt = qm?.title?.takeIf { it.isNotBlank() } ?: q.displayTitle
+            val qa = qm?.artist.orEmpty()
+            MusicDiscoverRepository.normMusicText(qt).takeIf { it.isNotEmpty() }?.let(excludeTitles::add)
+            MusicDiscoverRepository.songNormKey(qt, qa).takeIf { it.isNotBlank() }?.let(excludeKeys::add)
+        }
+        val sourcePref = _state.value.settings.musicDiscoverSource
+
+        _state.update { it.copy(similarRecommending = true) }
         infiniteRefillJob = viewModelScope.launch {
-            val candidates = withContext(Dispatchers.IO) {
-                runCatching {
-                    val sim = MusicRecommendationEngine.fetchSimilarSongs(
-                        item = seedItem,
-                        sourcePref = _state.value.settings.musicDiscoverSource,
-                    )
-                    if (sim.size >= 5) sim
-                    else sim + MusicDiscoverRepository.fetchAppleMostPlayed("tw", 15)
-                }.getOrDefault(emptyList())
-            }
-            val existingKeys = queue.map { it.displayTitle.lowercase() }.toHashSet()
-            val added = candidates
-                .filter { existingKeys.add(it.title.lowercase()) }
-                .take(8)
-                .map { WebStreamingMusic.buildEntryFromDiscoverItem(service, it) }
-            if (added.isNotEmpty()) {
-                queue = queue + added
-                player.addMediaItems(added.map(::itemOf))
-                _state.update { it.copy(queueVersion = it.queueVersion + 1) }
-                val idx = player.currentMediaItemIndex.coerceIn(queue.indices)
-                store.savePlaybackSession(queue, idx, player.currentPosition.coerceAtLeast(0L))
+            try {
+                val candidates = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val batch = MusicRecommendationEngine.fetchInfiniteSimilarBatch(
+                            seed = seedItem,
+                            sourcePref = sourcePref,
+                            excludeKeys = excludeKeys,
+                            excludeTitlesNorm = excludeTitles,
+                            limit = 10,
+                        )
+                        if (batch.isNotEmpty()) batch
+                        else MusicRecommendationEngine.fetchInfiniteSimilarBatch(
+                            seed = seedItem,
+                            sourcePref = sourcePref,
+                            excludeKeys = emptySet(),
+                            excludeTitlesNorm = setOf(MusicDiscoverRepository.normMusicText(seedTitle)),
+                            limit = 8,
+                        )
+                    }.getOrDefault(emptyList())
+                }
+                if (!_state.value.infiniteShuffle) return@launch
+                val existingUris = queue.mapTo(HashSet()) { it.uri }
+                val existingTitles = queue.mapTo(HashSet()) { MusicDiscoverRepository.normMusicText(it.displayTitle) }
+                val added = candidates
+                    .filter { existingTitles.add(MusicDiscoverRepository.normMusicText(it.title)) }
+                    .map { WebStreamingMusic.buildEntryFromDiscoverItem(service, it) }
+                    .filter { existingUris.add(it.uri) }
+                if (added.isNotEmpty()) {
+                    val prevLastIdx = queue.lastIndex
+                    queue = queue + added
+                    player.addMediaItems(added.map(::itemOf))
+                    _state.update { it.copy(queueVersion = it.queueVersion + 1) }
+                    val idx = resolveCurrentQueueIndex(_state.value.current ?: cur)
+                    store.savePlaybackSession(queue, idx, player.currentPosition.coerceAtLeast(0L))
+                    if (pendingAdvanceAfterSimilarRefill && prevLastIdx + 1 in queue.indices) {
+                        pendingAdvanceAfterSimilarRefill = false
+                        playQueueIndex(prevLastIdx + 1)
+                    }
+                }
+            } finally {
+                pendingAdvanceAfterSimilarRefill = false
+                _state.update { it.copy(similarRecommending = false) }
             }
         }
     }
@@ -700,6 +850,11 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
          * 解析当前播放曲目在队列中的真实下标：
          * 避免播放器清空或释放时 SimpleBasePlayer.currentMediaItemIndex 回退为 0 而误覆盖当前曲目下标。
          */
+        internal fun truncateQueueAfterIndex(queue: List<MediaEntry>, currentIndex: Int): List<MediaEntry> {
+            if (queue.isEmpty() || currentIndex !in queue.indices || currentIndex >= queue.lastIndex) return queue
+            return queue.subList(0, currentIndex + 1).toList()
+        }
+
         internal fun resolveQueueIndex(
             queue: List<MediaEntry>,
             currentUri: String,

@@ -715,7 +715,7 @@ internal fun resolveSourceStatusDotColor(
 
 @Composable
 private fun SongRecognizePillButton(onClick: () -> Unit) {
-    val tokens = playerSurfaceTokens(isAppDarkTheme())
+    val tokens = LocalPlayerSurfaceTokens.current
     Box(
         modifier = Modifier
             .size(30.dp)
@@ -742,7 +742,7 @@ private fun MusicSourcePill(
     onClick: () -> Unit,
 ) {
     val accent = LocalPlayerAccentColor.current
-    val tokens = playerSurfaceTokens(isAppDarkTheme())
+    val tokens = LocalPlayerSurfaceTokens.current
     val spotifyStatus by SpotifyAppRemoteBridge.status.collectAsStateWithLifecycle()
     val webSvc = spec.webService
     val dotColor = resolveSourceStatusDotColor(
@@ -814,7 +814,7 @@ private fun MusicLibraryBrowser(
     onShowMessage: (String) -> Unit,
 ) {
     val accent = LocalPlayerAccentColor.current
-    val tokens = playerSurfaceTokens(isAppDarkTheme())
+    val tokens = LocalPlayerSurfaceTokens.current
     var searchQuery by rememberSaveable(spec.kind, spec.serverId, spec.sectionKey) { mutableStateOf("") }
     var refreshTick by remember { mutableIntStateOf(0) }
     LaunchedEffect(jumpRequest?.nonce) {
@@ -1393,7 +1393,7 @@ private fun StorageFolderMusicContent(
 ) {
     val context = LocalContext.current
     val accent = LocalPlayerAccentColor.current
-    val tokens = playerSurfaceTokens(isAppDarkTheme())
+    val tokens = LocalPlayerSurfaceTokens.current
     val initialPath = spec.folderPath.ifEmpty { server.rootPath }
     val pathStack = remember(server.id, initialPath) { mutableStateListOf(initialPath to (spec.label.ifBlank { server.name })) }
     val currentPath = pathStack.last().first
@@ -2214,7 +2214,7 @@ private fun ContainerFullDescriptionCard(
     modifier: Modifier = Modifier,
 ) {
     val accent = LocalPlayerAccentColor.current
-    val tokens = playerSurfaceTokens(isAppDarkTheme())
+    val tokens = LocalPlayerSurfaceTokens.current
     val isArtist = type == "artist"
     val displayText = remember(type, description) {
         val clean = description
@@ -2300,7 +2300,7 @@ private fun DarkTrackRow(
     onClick: () -> Unit,
 ) {
     val accent = LocalPlayerAccentColor.current
-    val tokens = playerSurfaceTokens(isAppDarkTheme())
+    val tokens = LocalPlayerSurfaceTokens.current
     val shape = RoundedCornerShape(12.dp)
     // 去卡片化列表：去掉单曲独立圆角底块，仅保留柔和留白与正在播放微光高亮
     Row(

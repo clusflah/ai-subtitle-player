@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.res.Configuration
 import android.media.AudioManager
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -11,9 +13,16 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -324,7 +333,7 @@ fun MusicView(
             .pointerInput(Unit) { detectTapGestures { } },
     ) {
         Box(Modifier.fillMaxSize()) {
-            Backdrop(displayCover)
+            Backdrop(displayCover, playing = effectiveWantsPlay)
         }
         val immersive = !barsVisible && !onLibraryPage
         val immersiveVinyl = immersive && !onLyricsPage
@@ -423,6 +432,7 @@ fun MusicView(
                             Vinyl(
                                 cover = displayCover,
                                 playing = effectiveWantsPlay && vinylVisible,
+                                onClick = { selectPage(LYRICS_PAGE) },
                                 modifier = Modifier.vinylSquareSize(
                                     widthFraction = vinylWidthFraction,
                                     maxDiameter = vinylMaxDiameter,
@@ -614,20 +624,98 @@ fun MusicView(
     }
 }
 
-/** 背景：封面缩成很小再放大（就是模糊，Modifier.blur 要 Android 12），再压暗 */
+/** 仿 Apple Music 多层旋转高阶模糊流体背景 */
 @Composable
-private fun Backdrop(bmp: android.graphics.Bitmap?) {
-    if (bmp == null || bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) return
-    val tiny = remember(bmp) {
-        runCatching {
-            android.graphics.Bitmap.createScaledBitmap(bmp, 16, 16, true).asImageBitmap()
-        }.getOrNull()
-    } ?: return
-    Image(
-        tiny, null, contentScale = ContentScale.Crop, filterQuality = androidx.compose.ui.graphics.FilterQuality.High,
-        modifier = Modifier.fillMaxSize().alpha(0.7f),
+private fun Backdrop(bmp: android.graphics.Bitmap?, playing: Boolean = true) {
+    val inf = rememberInfiniteTransition(label = "desktopFluid")
+    val rot1 by inf.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(52_000, easing = LinearEasing), RepeatMode.Restart),
+        label = "dRot1",
     )
-    Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0xB3101010), Color(0x80202020), Color(0x66303030)))))
+    val rot2 by inf.animateFloat(
+        initialValue = 360f,
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(tween(38_000, easing = LinearEasing), RepeatMode.Restart),
+        label = "dRot2",
+    )
+    val drift by inf.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(18_000, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "dDrift",
+    )
+    val energyAlpha by animateFloatAsState(if (playing) 1f else 0.82f, tween(700), label = "dFluidEnergy")
+    val fluid = remember(bmp) {
+        if (bmp == null || bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) null
+        else runCatching {
+            val sz = 56
+            val scaled = android.graphics.Bitmap.createScaledBitmap(bmp, sz, sz, true)
+            val px = IntArray(sz * sz)
+            scaled.getPixels(px, 0, sz, 0, 0, sz, sz)
+            val buf = IntArray(sz * sz)
+            val r = 8
+            val div = 2 * r + 1
+            repeat(3) {
+                for (y in 0 until sz) {
+                    val row = y * sz
+                    var sr = 0; var sg = 0; var sb = 0
+                    for (k in -r..r) {
+                        val p = px[row + k.coerceIn(0, sz - 1)]
+                        sr += (p ushr 16) and 0xFF; sg += (p ushr 8) and 0xFF; sb += p and 0xFF
+                    }
+                    for (x in 0 until sz) {
+                        buf[row + x] = (0xFF shl 24) or ((sr / div) shl 16) or ((sg / div) shl 8) or (sb / div)
+                        val rem = px[row + (x - r).coerceIn(0, sz - 1)]
+                        val add = px[row + (x + r + 1).coerceIn(0, sz - 1)]
+                        sr += ((add ushr 16) and 0xFF) - ((rem ushr 16) and 0xFF)
+                        sg += ((add ushr 8) and 0xFF) - ((rem ushr 8) and 0xFF)
+                        sb += (add and 0xFF) - (rem and 0xFF)
+                    }
+                }
+                for (x in 0 until sz) {
+                    var sr = 0; var sg = 0; var sb = 0
+                    for (k in -r..r) {
+                        val p = buf[k.coerceIn(0, sz - 1) * sz + x]
+                        sr += (p ushr 16) and 0xFF; sg += (p ushr 8) and 0xFF; sb += p and 0xFF
+                    }
+                    for (y in 0 until sz) {
+                        px[y * sz + x] = (0xFF shl 24) or ((sr / div) shl 16) or ((sg / div) shl 8) or (sb / div)
+                        val rem = buf[(y - r).coerceIn(0, sz - 1) * sz + x]
+                        val add = buf[(y + r + 1).coerceIn(0, sz - 1) * sz + x]
+                        sr += ((add ushr 16) and 0xFF) - ((rem ushr 16) and 0xFF)
+                        sg += ((add ushr 8) and 0xFF) - ((rem ushr 8) and 0xFF)
+                        sb += (add and 0xFF) - (rem and 0xFF)
+                    }
+                }
+            }
+            android.graphics.Bitmap.createBitmap(px, sz, sz, android.graphics.Bitmap.Config.ARGB_8888).asImageBitmap()
+        }.getOrNull()
+    }
+    Box(Modifier.fillMaxSize().background(Color(0xFF0E1016))) {
+        Crossfade(targetState = fluid, animationSpec = tween(800), modifier = Modifier.fillMaxSize(), label = "dFluidCrossfade") { img ->
+            if (img != null) {
+                Box(Modifier.fillMaxSize().alpha(energyAlpha)) {
+                    Image(
+                        img, null, contentScale = ContentScale.Crop,
+                        filterQuality = androidx.compose.ui.graphics.FilterQuality.High,
+                        modifier = Modifier.fillMaxSize().graphicsLayer { scaleX = 1.6f; scaleY = 1.6f; rotationZ = rot1 },
+                    )
+                    Image(
+                        img, null, contentScale = ContentScale.Crop,
+                        filterQuality = androidx.compose.ui.graphics.FilterQuality.High,
+                        modifier = Modifier.fillMaxSize().graphicsLayer {
+                            alpha = 0.70f; scaleX = 1.95f; scaleY = 1.95f; rotationZ = rot2
+                            translationX = size.width * (-0.10f + 0.20f * drift)
+                            translationY = size.height * (-0.10f + 0.16f * drift)
+                        },
+                    )
+                }
+            }
+        }
+        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0x6606080E), Color(0x5206080E), Color(0x8806080E)))))
+    }
 }
 
 @Composable
@@ -710,45 +798,54 @@ private fun Modifier.vinylSquareSize(
 }
 
 @Composable
-private fun Vinyl(cover: android.graphics.Bitmap?, playing: Boolean, modifier: Modifier) {
-    // 播放时慢慢转，暂停停在原处
-    val angle = remember { Animatable(0f) }
-    LaunchedEffect(playing) {
-        while (playing) {
-            angle.animateTo(angle.value + 360f, tween(24_000, easing = LinearEasing))
-            angle.snapTo(angle.value % 360f)
-        }
-    }
+private fun Vinyl(
+    cover: android.graphics.Bitmap?,
+    playing: Boolean,
+    onClick: (() -> Unit)? = null,
+    modifier: Modifier,
+) {
+    val shape = RoundedCornerShape(20.dp)
     val coverBitmap = remember(cover) {
         cover?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }?.asImageBitmap()
     }
+    val cardScale by animateFloatAsState(
+        targetValue = if (playing) 1f else 0.86f,
+        animationSpec = spring(dampingRatio = 0.76f, stiffness = Spring.StiffnessLow),
+        label = "desktopAmCardScale",
+    )
+    val cardShadow by animateDpAsState(
+        targetValue = if (playing) 28.dp else 10.dp,
+        animationSpec = tween(360),
+        label = "desktopAmCardShadow",
+    )
     Box(
-        modifier.shadow(24.dp, CircleShape, ambientColor = Color(0x66000000), spotColor = Color(0x88000000)),
+        modifier
+            .graphicsLayer {
+                scaleX = cardScale
+                scaleY = cardScale
+            }
+            .shadow(cardShadow, shape, ambientColor = Color(0x66000000), spotColor = Color(0x99000000))
+            .clip(shape)
+            .background(Color(0xFF1A1E28))
+            .border(0.6.dp, Color(0x38FFFFFF), shape)
+            .let { mod ->
+                if (onClick != null) {
+                    mod.clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onClick,
+                    )
+                } else mod
+            },
         contentAlignment = Alignment.Center,
     ) {
-        Box(Modifier.fillMaxSize().graphicsLayer { rotationZ = angle.value }, contentAlignment = Alignment.Center) {
-            Canvas(Modifier.fillMaxSize()) {
-                val r = size.minDimension / 2
-                drawCircle(Color(0xFF0E0E0E), r)
-                drawCircle(Color(0x33FFFFFF), r - 1.dp.toPx(), style = Stroke(1.dp.toPx()))
-                // 纹路
-                var gr = r * 0.97f
-                while (gr > r * 0.72f) {
-                    drawCircle(Color(0x14FFFFFF), gr, style = Stroke(0.6.dp.toPx()))
-                    gr -= 3.dp.toPx()
+        Crossfade(targetState = coverBitmap, animationSpec = tween(420), modifier = Modifier.fillMaxSize(), label = "desktopCoverCrossfade") { bmp ->
+            if (bmp != null) {
+                Image(bmp, "专辑封面", contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+            } else {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Icon(AppIcons.MusicNote, null, tint = Color(0xFF8892A4), modifier = Modifier.size(72.dp))
                 }
-                // 斜着的一道反光
-                drawCircle(
-                    Brush.linearGradient(listOf(Color.Transparent, Color(0x1AFFFFFF), Color.Transparent), Offset(0f, 0f), Offset(size.width, size.height)),
-                    r,
-                )
-            }
-            Box(
-                Modifier.fillMaxSize(0.70f).clip(CircleShape).background(Color(0xFF2A2A2A)).border(3.dp, Color(0xFF050505), CircleShape),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (coverBitmap != null) Image(coverBitmap, "封面", contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                else Icon(AppIcons.MusicNote, null, tint = Color(0xFF777777), modifier = Modifier.size(72.dp))
             }
         }
     }
@@ -896,19 +993,19 @@ private fun MusicSeekBar(
 
 // ---------------- 播放按钮 ----------------
 
-/** 播放顺序：顺序播放 → 列表循环 → 单曲循环 → 随机播放 → 无限随机 */
+/** 播放列表抽屉内的播放顺序：顺序播放 → 列表循环 → 单曲循环 → 随机播放 → 相似推荐 */
 private enum class PlayMode(val label: String, val toastLabel: String, val icon: ImageVector) {
     ORDER("顺序播放", "顺序播放", AppIcons.PlaylistPlay),
     LOOP("列表循环", "列表循环", AppIcons.Repeat),
     ONE("单曲循环", "单曲循环", AppIcons.RepeatOne),
     SHUFFLE("随机播放", "随机播放", AppIcons.Shuffle),
-    INFINITE("无限随机", "无限随机 · 自动续播推荐好歌", AppIcons.AllInclusive);
+    INFINITE("相似推荐", "相似推荐 · 自动无限续播相似曲目", AppIcons.AutoAwesome);
 
     fun apply(vm: MainViewModel) {
         val inf = this == INFINITE
-        val shuf = this == SHUFFLE || inf
+        val shuf = this == SHUFFLE
         val rep = when (this) {
-            ORDER -> Player.REPEAT_MODE_OFF
+            ORDER, INFINITE -> Player.REPEAT_MODE_OFF
             ONE -> Player.REPEAT_MODE_ONE
             else -> Player.REPEAT_MODE_ALL
         }
@@ -939,6 +1036,7 @@ private fun rememberPlayMode(vm: MainViewModel, player: Player): Pair<PlayMode, 
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PlayControls(
     vm: MainViewModel,
@@ -950,19 +1048,51 @@ private fun PlayControls(
     onQueue: () -> Unit,
 ) {
     val mainState by vm.state.collectAsStateWithLifecycle()
-    val (mode, next) = rememberPlayMode(vm, player)
+    val similarActive = mainState.infiniteShuffle
     val hasMultiQueue = mainState.queueVersion >= 0 && vm.queueSize > 1
     val canSkipPrev = activeMusic && hasMultiQueue
-    val canSkipNext = activeMusic && (hasMultiQueue || mode == PlayMode.INFINITE)
+    val canSkipNext = activeMusic && (hasMultiQueue || similarActive)
+    val pillShape = RoundedCornerShape(12.dp)
+    val similarBg by animateColorAsState(if (similarActive) Color(0x36FFFFFF) else Color.Transparent, tween(240), label = "dSimBg")
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically,
     ) {
-        IconButton(
-            onClick = { onMessage(next().toastLabel) },
-            modifier = Modifier.tvFocusRing(CircleShape, color = Color.White),
+        Box(
+            modifier = Modifier
+                .size(44.dp)
+                .tvFocusRing(pillShape, color = Color.White)
+                .clip(pillShape)
+                .background(similarBg)
+                .let { mod -> if (similarActive) mod.border(0.6.dp, Orange.copy(alpha = 0.7f), pillShape) else mod }
+                .combinedClickable(
+                    onClick = {
+                        if (!activeMusic) {
+                            onIdlePlay?.invoke()
+                            val on = vm.toggleSimilarRecommend(forceRefreshCurrent = true)
+                            if (on) onMessage("已开启相似推荐 · 正在无限推荐相似曲目")
+                        } else {
+                            val on = vm.toggleSimilarRecommend()
+                            onMessage(if (on) "已开启相似推荐 · 正在无限推荐相似曲目" else "已关闭相似推荐")
+                        }
+                    },
+                    onLongClick = {
+                        if (!activeMusic) onIdlePlay?.invoke()
+                        vm.toggleSimilarRecommend(forceRefreshCurrent = true)
+                        onMessage("已按当前歌曲刷新相似推荐曲目")
+                    },
+                ),
+            contentAlignment = Alignment.Center,
         ) {
-            Icon(mode.icon, mode.label, tint = if (mode == PlayMode.INFINITE) Orange else Color.White, modifier = Modifier.size(28.dp))
+            if (mainState.similarRecommending) {
+                CircularProgressIndicator(modifier = Modifier.size(32.dp), strokeWidth = 1.6.dp, color = Orange)
+            }
+            Icon(
+                AppIcons.AutoAwesome,
+                if (similarActive) "已开启相似推荐（点击关闭，长按刷新）" else "相似推荐（无限推荐相似曲目）",
+                tint = if (similarActive) Color.White else Dim,
+                modifier = Modifier.size(25.dp),
+            )
         }
         IconButton(
             onClick = {

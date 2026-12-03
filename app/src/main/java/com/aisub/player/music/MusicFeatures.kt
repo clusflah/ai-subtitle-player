@@ -188,7 +188,7 @@ class MusicFeatures(
         val titleOrArtistChanged = updatedTags.title != oldTags.title || updatedTags.artist != oldTags.artist
         rawTags = updatedTags
         _state.update { it.copy(tags = updatedTags) }
-        if (cur.cover == null && !coverUrl.isNullOrBlank()) {
+        if ((cur.cover == null || maxOf(cur.cover.width, cur.cover.height) < 480) && !coverUrl.isNullOrBlank()) {
             launchCoverLoad(e, updatedTags)
         }
         if ((titleOrArtistChanged || (cur.lyrics == null && lyricsJob?.isActive != true)) && settings().musicOnlineLookup && updatedTags.title.isNotBlank()) {
@@ -455,10 +455,13 @@ class MusicFeatures(
         if (entry?.uri == e.uri) _state.update { it.copy(cover = online, coverSource = "在线") }
     }
 
-    /** Plex / Emby / Jellyfin / Navidrome / Subsonic 音乐库提供的专辑封面 */
+    /** Plex / Emby / Jellyfin / Navidrome / Subsonic / 流媒体音乐库提供的专辑封面 */
     private fun serverCover(e: MediaEntry): Bitmap? {
         val coverUrl = com.aisub.player.remote.cloud.ServerProgress.find(e.uri)?.coverUrl ?: return null
-        val bytes = com.aisub.player.ui.ImageLoader.cachedBytes(app, coverUrl)
+        val hdUrl = upgradeCoverUrlForHd(coverUrl)
+        val bytes = (if (hdUrl != coverUrl) fetchServerImageBytes(hdUrl) else null)
+            ?: com.aisub.player.ui.ImageLoader.cachedBytes(app, hdUrl)
+            ?: com.aisub.player.ui.ImageLoader.cachedBytes(app, coverUrl)
             ?: fetchServerImageBytes(coverUrl)
             ?: return null
         return decode(bytes)?.also { runCatching { coverFile(e).writeBytes(bytes) } }
@@ -529,6 +532,34 @@ class MusicFeatures(
                 )
             }
             return fileTags.copy(durationMs = dur)
+        }
+
+        internal fun upgradeCoverUrlForHd(url: String): String {
+            val trimmed = url.trim()
+            if (trimmed.isEmpty()) return trimmed
+            if (trimmed.contains("mzstatic.com/image/thumb/", ignoreCase = true)) {
+                return trimmed.replace(
+                    Regex("""/(\d+)x(\d+)(bb|cc|sr)?\.(jpg|jpeg|png|webp)(\?.*)?$""", RegexOption.IGNORE_CASE),
+                ) { m ->
+                    val w = m.groupValues[1].toIntOrNull() ?: 0
+                    val ext = m.groupValues[4]
+                    val query = m.groupValues[5]
+                    if (w in 1..799) "/1000x1000bb.$ext$query" else m.value
+                }
+            }
+            if (trimmed.contains("i.scdn.co/image/", ignoreCase = true)) {
+                return trimmed
+                    .replace("ab67616d00004851", "ab67616d0000b273", ignoreCase = true)
+                    .replace("ab67616d00001e02", "ab67616d0000b273", ignoreCase = true)
+            }
+            if (trimmed.contains("music.126.net/", ignoreCase = true)) {
+                val base = trimmed.substringBefore('?')
+                return "$base?param=800y800"
+            }
+            if (trimmed.contains("y.gtimg.cn/music/photo_new/T002R", ignoreCase = true)) {
+                return trimmed.replace(Regex("""T002R\d+x\d+M000""", RegexOption.IGNORE_CASE), "T002R800x800M000")
+            }
+            return trimmed
         }
 
         internal fun looksSplitFromStreamingTitle(oldTags: TrackTags, incomingTitle: String): Boolean {

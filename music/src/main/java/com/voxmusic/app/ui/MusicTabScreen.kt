@@ -586,7 +586,7 @@ internal fun resolveSourceStatusDotColor(
 
 @Composable
 private fun SongRecognizePillButton(onClick: () -> Unit) {
-    val tokens = playerSurfaceTokens(isAppDarkTheme())
+    val tokens = LocalPlayerSurfaceTokens.current
     Box(
         modifier = Modifier
             .size(30.dp)
@@ -612,7 +612,7 @@ private fun MusicSourcePill(
     onClick: () -> Unit,
 ) {
     val accent = LocalPlayerAccentColor.current
-    val tokens = playerSurfaceTokens(isAppDarkTheme())
+    val tokens = LocalPlayerSurfaceTokens.current
     val spotifyStatus by SpotifyAppRemoteBridge.status.collectAsStateWithLifecycle()
     val dotColor = resolveSourceStatusDotColor(
         service = service,
@@ -675,7 +675,7 @@ private fun StreamingLibraryBrowser(
 ) {
     val context = LocalContext.current
     val accent = LocalPlayerAccentColor.current
-    val tokens = playerSurfaceTokens(isAppDarkTheme())
+    val tokens = LocalPlayerSurfaceTokens.current
     val spotifyStatus by SpotifyAppRemoteBridge.status.collectAsStateWithLifecycle()
     val isLogged = service in loggedInServices
     var searchExpanded by rememberSaveable(service) { mutableStateOf(false) }
@@ -1311,7 +1311,7 @@ private fun DarkTrackRow(
     onClick: () -> Unit,
 ) {
     val accent = LocalPlayerAccentColor.current
-    val tokens = playerSurfaceTokens(isAppDarkTheme())
+    val tokens = LocalPlayerSurfaceTokens.current
     val shape = RoundedCornerShape(12.dp)
     // 去卡片化列表：去掉每首单曲独立的圆角底块，仅用舒适留白与通透封面呈现层次
     Row(

@@ -6,6 +6,7 @@ import android.media.AudioManager
 import android.os.Build
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -95,16 +96,19 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.BlurredEdgeTreatment
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
@@ -330,7 +334,14 @@ fun MusicView(
 
     val context = LocalContext.current
     val isDark = isAppDarkTheme()
-    val tokens = playerSurfaceTokens(isDark)
+    val browseTokens = playerSurfaceTokens(isDark)
+    val songPageOffset = if (tv) {
+        (currentPage - songPageIdx).toFloat()
+    } else {
+        (pager.currentPage - songPageIdx) + pager.currentPageOffsetFraction
+    }
+    val songImmersion = (1f - abs(songPageOffset)).coerceIn(0f, 1f)
+    val tokens = lerpPlayerSurfaceTokens(browseTokens, ImmersiveAppleMusicTokens, songImmersion)
     var adjustingLyrics by remember(trackKey) { mutableStateOf(false) }
     var showLyricsMenu by remember { mutableStateOf(false) }
     var controlWakeSeq by remember { mutableIntStateOf(0) }
@@ -349,8 +360,10 @@ fun MusicView(
             controlsTemporarilyAwake = false
         }
     }
-    val ambientPalette = remember(displayCover, isDark) { AmbientPalettes.extract(displayCover, dark = isDark) }
-    val accentColor by animateColorAsState(ambientPalette.accent, tween(750), label = "playerAccent")
+    val immersivePalette = remember(displayCover) { AmbientPalettes.extract(displayCover, dark = true) }
+    val browsePalette = remember(displayCover, isDark) { AmbientPalettes.extract(displayCover, dark = isDark) }
+    val targetAccent = if (songImmersion >= 0.45f) immersivePalette.accent else browsePalette.accent
+    val accentColor by animateColorAsState(targetAccent, tween(750), label = "playerAccent")
 
     val enterLyrics: () -> Unit = {
         showLyrics = true
@@ -403,36 +416,66 @@ fun MusicView(
         label = "lyricsControlsAlpha",
     )
 
-    CompositionLocalProvider(LocalPlayerAccentColor provides accentColor) {
-        Box(Modifier.fillMaxSize().background(if (isDark) tokens.baseBg else MaterialTheme.colorScheme.background)) {
-            AuroraBackdrop(
+    val lyricsCoverFraction by animateFloatAsState(
+        targetValue = if (showLyrics) 0f else 1f,
+        animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing),
+        label = "lyricsCoverFraction",
+    )
+    val heroVisibility = (songImmersion * lyricsCoverFraction).coerceIn(0f, 1f)
+    val heroHeight = minOf((config.screenHeightDp.dp * 0.62f), (config.screenWidthDp.dp * 1.24f))
+
+    val songPageVisible = if (tv) currentPage == songPageIdx else (pager.currentPage == songPageIdx || pager.targetPage == songPageIdx)
+    CompositionLocalProvider(
+        LocalPlayerAccentColor provides accentColor,
+        LocalPlayerSurfaceTokens provides browseTokens,
+    ) {
+        Box(Modifier.fillMaxSize().background(ImmersiveAppleMusicTokens.baseBg)) {
+            AppleMusicFluidBackdrop(
                 bmp = displayCover,
-                palette = ambientPalette,
+                immersivePalette = immersivePalette,
+                browsePalette = browsePalette,
                 playing = effectiveWantsPlay,
-                tokens = tokens,
+                songImmersion = songImmersion,
+                baseIsDark = isDark,
+                browseTokens = browseTokens,
             )
+            if (!landscape && heroVisibility > 0.004f) {
+                ImmersiveAlbumHero(
+                    cover = displayCover,
+                    playing = effectiveWantsPlay && songPageVisible && !showLyrics,
+                    visibility = heroVisibility,
+                    lyricsExpandProgress = 1f - lyricsCoverFraction,
+                    pagerOffset = songPageOffset,
+                    accent = accentColor,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(heroHeight)
+                        .align(Alignment.TopCenter),
+                )
+            }
             val controlsBottomPad = when {
                 landscape -> 8.dp
                 inHomeTab -> 8.dp
                 else -> 18.dp
             }
-            val songPageVisible = if (tv) currentPage == songPageIdx else (pager.currentPage == songPageIdx || pager.targetPage == songPageIdx)
             val pages: @Composable (Modifier) -> Unit = { mod ->
                 Column(mod) {
-                    TopTabs(
-                        page = currentPage,
-                        showDiscoverTab = hasDiscover,
-                        showLibraryTab = hasLibrary,
-                        tokens = tokens,
-                        onBack = onBack,
-                        trailingContent = topTrailingContent,
-                        modifier = Modifier.graphicsLayer {
-                            compositingStrategy = if (controlsAlpha < 0.995f) CompositingStrategy.Offscreen else CompositingStrategy.Auto
-                            alpha = controlsAlpha
-                        },
-                    ) { targetPage ->
-                        wakeControls()
-                        selectPage(targetPage)
+                    CompositionLocalProvider(LocalPlayerSurfaceTokens provides tokens) {
+                        TopTabs(
+                            page = currentPage,
+                            showDiscoverTab = hasDiscover,
+                            showLibraryTab = hasLibrary,
+                            tokens = tokens,
+                            onBack = onBack,
+                            trailingContent = topTrailingContent,
+                            modifier = Modifier.graphicsLayer {
+                                compositingStrategy = if (controlsAlpha < 0.995f) CompositingStrategy.Offscreen else CompositingStrategy.Auto
+                                alpha = controlsAlpha
+                            },
+                        ) { targetPage ->
+                            wakeControls()
+                            selectPage(targetPage)
+                        }
                     }
                     val renderPageContent: @Composable (Int) -> Unit = { page ->
                         when (page) {
@@ -443,9 +486,9 @@ fun MusicView(
                                 transitionSpec = {
                                     if (targetState) {
                                         (fadeIn(tween(380, delayMillis = 80)) + scaleIn(tween(380, delayMillis = 80), initialScale = 0.96f)) togetherWith
-                                            (fadeOut(tween(300)) + scaleOut(tween(320), targetScale = 0.86f))
+                                            (fadeOut(tween(300)) + scaleOut(tween(320), targetScale = 0.92f))
                                     } else {
-                                        (fadeIn(tween(320, delayMillis = 60)) + scaleIn(tween(340, delayMillis = 60), initialScale = 0.88f)) togetherWith
+                                        (fadeIn(tween(320, delayMillis = 60)) + scaleIn(tween(340, delayMillis = 60), initialScale = 0.94f)) togetherWith
                                             fadeOut(tween(240))
                                     }
                                 },
@@ -476,26 +519,34 @@ fun MusicView(
                                         onMessage = onMessage,
                                         activeMusic = activeMusic,
                                     )
-                                } else {
+                                } else if (landscape) {
                                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                        Vinyl(
+                                        AppleMusicAlbumCard(
                                             cover = displayCover,
                                             playing = effectiveWantsPlay && songPageVisible && !showLyrics,
-                                            modifier = Modifier
-                                                .vinylSquareSize(
-                                                    widthFraction = if (landscape) 0.70f else 0.80f,
-                                                    maxDiameter = 392.dp,
-                                                    maxHeightFraction = if (landscape) 0.86f else 0.84f,
-                                                )
-                                                .tvFocusRing(CircleShape, color = tokens.focusRing)
-                                                .clip(CircleShape)
-                                                .clickable(
-                                                    interactionSource = remember { MutableInteractionSource() },
-                                                    indication = null,
-                                                    onClick = enterLyrics,
-                                                ),
+                                            accent = accentColor,
+                                            tokens = tokens,
+                                            onClick = enterLyrics,
+                                            modifier = Modifier.vinylSquareSize(
+                                                widthFraction = 0.72f,
+                                                maxDiameter = 392.dp,
+                                                maxHeightFraction = 0.84f,
+                                            ),
                                         )
                                     }
+                                } else {
+                                    // 竖屏沉浸式全出血封面已在底层延伸至状态栏与顶栏后方，此处保留无感触控热区点击展开滚动歌词
+                                    Box(
+                                        Modifier
+                                            .fillMaxSize()
+                                            .padding(horizontal = 16.dp, vertical = 8.dp)
+                                            .tvFocusRing(RoundedCornerShape(20.dp), color = tokens.focusRing)
+                                            .clickable(
+                                                interactionSource = remember { MutableInteractionSource() },
+                                                indication = null,
+                                                onClick = enterLyrics,
+                                            ),
+                                    )
                                 }
                             }
                         }
@@ -541,8 +592,8 @@ fun MusicView(
                             modifier = Modifier.size(34.dp).tvFocusRing(CircleShape, color = tokens.focusRing),
                         ) {
                             Icon(
-                                if (showLyrics) AppIcons.Album else AppIcons.Lyrics,
-                                contentDescription = if (showLyrics) "切回黑胶唱片" else "展开滚动歌词",
+                                if (showLyrics) AppIcons.Image else AppIcons.Lyrics,
+                                contentDescription = if (showLyrics) "切回沉浸封面" else "展开滚动歌词",
                                 tint = albumSwitchTint,
                                 modifier = Modifier.size(19.dp),
                             )
@@ -725,8 +776,8 @@ fun MusicView(
                             title = tags.title,
                             subtitle = listOfNotNull(tags.artist, tags.album).joinToString(" · "),
                             cover = displayCover,
-                            accent = accentColor,
-                            tokens = tokens,
+                            accent = browsePalette.accent,
+                            tokens = browseTokens,
                             playing = effectiveWantsPlay,
                             progress = miniProgress,
                             onOpen = { selectPage(songPageIdx) },
@@ -753,124 +804,193 @@ fun MusicView(
 }
 
 /**
- * 双态动态极光流光背景（Mesh Gradient）：
- * - 深色模式：3 团明度 15%–22% 的暗调弥散光斑缓慢流动；
- * - 浅色模式：基于当前浅色主题底色叠加 3 团明度 82%–90% 的清透柔雾冰川光斑，优雅护眼。
+ * 仿 Apple Music 多层流体模糊动态背景：
+ * - 基于当前专辑封面提取 64x64 色彩调优高阶模糊贴图，以 3 层不同尺度与反向慢速漂移旋转叠加，切歌时平滑交叉溶解；
+ * - 歌曲/歌词页始终保持全屏沉浸流体视觉；浅色模式下向右/左滑入「发现 / 乐库」时顺滑过渡至清透柔雾底色，兼顾两套界面可读性。
  */
 @Composable
-private fun AuroraBackdrop(
+private fun AppleMusicFluidBackdrop(
     bmp: android.graphics.Bitmap?,
-    palette: AmbientPalette,
+    immersivePalette: AmbientPalette,
+    browsePalette: AmbientPalette,
     playing: Boolean,
-    tokens: PlayerSurfaceTokens,
+    songImmersion: Float,
+    baseIsDark: Boolean,
+    browseTokens: PlayerSurfaceTokens,
 ) {
-    val c1 by animateColorAsState(palette.aurora1, tween(950), label = "aurora1")
-    val c2 by animateColorAsState(palette.aurora2, tween(1100), label = "aurora2")
-    val c3 by animateColorAsState(palette.aurora3, tween(1250), label = "aurora3")
+    val c1 by animateColorAsState(immersivePalette.aurora1, tween(950), label = "amAurora1")
+    val c2 by animateColorAsState(immersivePalette.aurora2, tween(1100), label = "amAurora2")
+    val c3 by animateColorAsState(immersivePalette.aurora3, tween(1250), label = "amAurora3")
 
-    val inf = rememberInfiniteTransition(label = "auroraMotion")
-    val phase1 by inf.animateFloat(
+    val inf = rememberInfiniteTransition(label = "appleMusicFluid")
+    val rot1 by inf.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(52_000, easing = LinearEasing), RepeatMode.Restart),
+        label = "fluidRot1",
+    )
+    val rot2 by inf.animateFloat(
+        initialValue = 360f,
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(tween(38_000, easing = LinearEasing), RepeatMode.Restart),
+        label = "fluidRot2",
+    )
+    val drift by inf.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(14_000, easing = FastOutSlowInEasing), RepeatMode.Reverse),
-        label = "p1",
+        animationSpec = infiniteRepeatable(tween(18_000, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "fluidDrift",
     )
-    val phase2 by inf.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(19_000, easing = FastOutSlowInEasing), RepeatMode.Reverse),
-        label = "p2",
-    )
-    val phase3 by inf.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(23_000, easing = FastOutSlowInEasing), RepeatMode.Reverse),
-        label = "p3",
-    )
-    val breathAlpha by animateFloatAsState(
-        targetValue = if (tokens.isDark) {
-            if (playing) 0.96f else 0.72f
-        } else {
-            if (playing) 0.86f else 0.68f
-        },
-        animationSpec = tween(700),
-        label = "auroraBreath",
+    val energyAlpha by animateFloatAsState(
+        targetValue = if (playing) 1f else 0.84f,
+        animationSpec = tween(800),
+        label = "fluidEnergy",
     )
 
-    val tiny = remember(bmp) {
-        if (bmp == null || bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) null
-        else runCatching {
-            val safeBmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && bmp.config == android.graphics.Bitmap.Config.HARDWARE) {
-                bmp.copy(android.graphics.Bitmap.Config.ARGB_8888, false) ?: return@runCatching null
-            } else {
-                bmp
-            }
-            android.graphics.Bitmap.createScaledBitmap(safeBmp, 16, 16, true).asImageBitmap()
-        }.getOrNull()
+    val fluidBitmap = remember(bmp) {
+        AmbientPalettes.buildFluidBackdropBitmap(bmp, size = 64, radius = 9)?.asImageBitmap()
     }
 
-    Box(Modifier.fillMaxSize().let { if (tokens.isDark) it.background(tokens.baseBg) else it.appMainBackground() }) {
-        if (tiny != null) {
-            Image(
-                tiny, null,
-                contentScale = ContentScale.Crop,
-                filterQuality = androidx.compose.ui.graphics.FilterQuality.High,
-                modifier = Modifier.fillMaxSize().alpha(if (tokens.isDark) 0.16f else 0.08f),
-            )
+    Box(Modifier.fillMaxSize().background(ImmersiveAppleMusicTokens.baseBg)) {
+        Crossfade(
+            targetState = fluidBitmap,
+            animationSpec = tween(durationMillis = 850, easing = FastOutSlowInEasing),
+            modifier = Modifier.fillMaxSize(),
+            label = "fluidCoverCrossfade",
+        ) { layerBmp ->
+            if (layerBmp != null) {
+                Box(Modifier.fillMaxSize().alpha(energyAlpha)) {
+                    Image(
+                        bitmap = layerBmp,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        filterQuality = androidx.compose.ui.graphics.FilterQuality.High,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                scaleX = 1.65f
+                                scaleY = 1.65f
+                                rotationZ = rot1
+                            },
+                    )
+                    Image(
+                        bitmap = layerBmp,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        filterQuality = androidx.compose.ui.graphics.FilterQuality.High,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                alpha = 0.74f
+                                scaleX = 2.05f
+                                scaleY = 2.05f
+                                rotationZ = rot2
+                                translationX = size.width * (-0.12f + 0.24f * drift)
+                                translationY = size.height * (-0.14f + 0.18f * drift)
+                            },
+                    )
+                    Image(
+                        bitmap = layerBmp,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        filterQuality = androidx.compose.ui.graphics.FilterQuality.High,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                alpha = 0.62f
+                                scaleX = 1.90f
+                                scaleY = 1.90f
+                                rotationZ = (rot1 * 0.7f + 135f) % 360f
+                                translationX = size.width * (0.14f - 0.22f * drift)
+                                translationY = size.height * (0.18f - 0.16f * drift)
+                            },
+                    )
+                }
+            } else {
+                Canvas(Modifier.fillMaxSize().alpha(energyAlpha)) {
+                    val w = size.width
+                    val h = size.height
+                    val baseR = maxOf(w, h)
+                    val o1 = Offset(w * (0.20f + 0.34f * drift), h * 0.22f)
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(c1.copy(alpha = 0.92f), c1.copy(alpha = 0.35f), Color.Transparent),
+                            center = o1,
+                            radius = baseR * 0.74f,
+                        ),
+                        center = o1,
+                        radius = baseR * 0.74f,
+                    )
+                    val o2 = Offset(w * (0.82f - 0.30f * drift), h * 0.52f)
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(c2.copy(alpha = 0.86f), c2.copy(alpha = 0.30f), Color.Transparent),
+                            center = o2,
+                            radius = baseR * 0.70f,
+                        ),
+                        center = o2,
+                        radius = baseR * 0.70f,
+                    )
+                    val o3 = Offset(w * 0.46f, h * (0.84f - 0.12f * drift))
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(c3.copy(alpha = 0.82f), c3.copy(alpha = 0.26f), Color.Transparent),
+                            center = o3,
+                            radius = baseR * 0.66f,
+                        ),
+                        center = o3,
+                        radius = baseR * 0.66f,
+                    )
+                }
+            }
         }
-        Canvas(Modifier.fillMaxSize().alpha(breathAlpha)) {
-            val w = size.width
-            val h = size.height
-            val baseR = maxOf(w, h)
-            val o1 = Offset(w * (0.18f + 0.36f * phase1), h * (0.16f + 0.14f * phase2))
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(c1.copy(alpha = 0.88f), c1.copy(alpha = 0.32f), Color.Transparent),
-                    center = o1,
-                    radius = baseR * (0.68f + 0.08f * phase3),
-                ),
-                center = o1,
-                radius = baseR * (0.68f + 0.08f * phase3),
-            )
-            val o2 = Offset(w * (0.84f - 0.32f * phase2), h * (0.44f + 0.18f * phase1))
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(c2.copy(alpha = 0.82f), c2.copy(alpha = 0.28f), Color.Transparent),
-                    center = o2,
-                    radius = baseR * (0.64f + 0.08f * phase1),
-                ),
-                center = o2,
-                radius = baseR * (0.64f + 0.08f * phase1),
-            )
-            val o3 = Offset(w * (0.36f + 0.34f * phase3), h * (0.84f - 0.14f * phase2))
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(c3.copy(alpha = 0.78f), c3.copy(alpha = 0.24f), Color.Transparent),
-                    center = o3,
-                    radius = baseR * (0.62f + 0.07f * phase2),
-                ),
-                center = o3,
-                radius = baseR * (0.62f + 0.07f * phase2),
-            )
-        }
-        // 深色顶底克制暗角 / 浅色顶底清透云雾，稳住整体明度与文字对比度
+        // Apple Music 沉浸暗角遮罩：柔化高光并稳住底部歌名、进度条与控制栏对比度
         Box(
-            Modifier.fillMaxSize().background(
-                if (tokens.isDark) {
+            Modifier
+                .fillMaxSize()
+                .background(
                     Brush.verticalGradient(
-                        0f to Color(0x6606080C),
-                        0.45f to Color(0x2E06080C),
-                        1f to Color(0x8806080C),
-                    )
-                } else {
-                    Brush.verticalGradient(
-                        0f to Color(0x52FFFFFF),
-                        0.45f to Color(0x24FFFFFF),
-                        1f to Color(0x6BFFFFFF),
-                    )
-                },
-            ),
+                        0.00f to Color(0x4705070C),
+                        0.38f to Color(0x1F05070C),
+                        0.68f to Color(0x4D05070C),
+                        1.00f to Color(0x8C05070C),
+                    ),
+                ),
         )
+        // 浅色模式下滑动到「发现 / 乐库」浏览页时平滑叠入清透冰川底色，确保浅色列表文字高对比可读
+        val lightBrowseAlpha = if (baseIsDark) 0f else (1f - songImmersion).coerceIn(0f, 1f)
+        if (lightBrowseAlpha > 0.004f) {
+            val lc1 by animateColorAsState(browsePalette.aurora1, tween(900), label = "lightBrowse1")
+            val lc2 by animateColorAsState(browsePalette.aurora2, tween(900), label = "lightBrowse2")
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .alpha(lightBrowseAlpha)
+                    .background(browseTokens.baseBg),
+            ) {
+                Canvas(Modifier.fillMaxSize()) {
+                    val baseR = maxOf(size.width, size.height)
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(lc1.copy(alpha = 0.85f), Color.Transparent),
+                            center = Offset(size.width * 0.25f, size.height * 0.18f),
+                            radius = baseR * 0.70f,
+                        ),
+                        center = Offset(size.width * 0.25f, size.height * 0.18f),
+                        radius = baseR * 0.70f,
+                    )
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(lc2.copy(alpha = 0.78f), Color.Transparent),
+                            center = Offset(size.width * 0.80f, size.height * 0.56f),
+                            radius = baseR * 0.68f,
+                        ),
+                        center = Offset(size.width * 0.80f, size.height * 0.56f),
+                        radius = baseR * 0.68f,
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -1065,7 +1185,7 @@ private fun TopTabs(
     }
 }
 
-// ---------------- 歌曲：转动的唱片 ----------------
+// ---------------- 歌曲：仿 Apple Music 沉浸式封面 ----------------
 
 private fun Modifier.vinylSquareSize(
     widthFraction: Float,
@@ -1079,46 +1199,198 @@ private fun Modifier.vinylSquareSize(
     layout(side, side) { placeable.placeRelative(0, 0) }
 }
 
+/**
+ * 仿 Apple Music（iOS 17 / iOS 18）竖屏全出血沉浸式专辑封面：
+ * - 封面从屏幕最顶端（穿过状态栏与顶栏后方）铺满横向边缘，底部经多段柔雾羽化无痕融入流体动态背景；
+ * - 播放时带极细腻的 Album Motion 呼吸微动效，暂停时以物理弹簧平滑收敛静止，告别传统圆形旋转黑胶。
+ */
 @Composable
-private fun Vinyl(cover: android.graphics.Bitmap?, playing: Boolean, modifier: Modifier) {
-    // 播放时慢慢转，暂停停在原处
-    val angle = remember { Animatable(0f) }
-    LaunchedEffect(playing) {
-        while (playing) {
-            angle.animateTo(angle.value + 360f, tween(24_000, easing = LinearEasing))
-            angle.snapTo(angle.value % 360f)
-        }
-    }
+private fun ImmersiveAlbumHero(
+    cover: android.graphics.Bitmap?,
+    playing: Boolean,
+    visibility: Float,
+    lyricsExpandProgress: Float,
+    pagerOffset: Float,
+    accent: Color,
+    modifier: Modifier = Modifier,
+) {
     val coverBitmap = remember(cover) {
         cover?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }?.asImageBitmap()
     }
+    val playRestScale by animateFloatAsState(
+        targetValue = if (playing) 1.022f else 1.0f,
+        animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessLow),
+        label = "heroPlayScale",
+    )
+    val pauseVeilAlpha by animateFloatAsState(
+        targetValue = if (playing) 0f else 0.10f,
+        animationSpec = tween(420),
+        label = "heroPauseVeil",
+    )
+    val inf = rememberInfiniteTransition(label = "heroAlbumMotion")
+    val breath by inf.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(15_000, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "heroBreath",
+    )
+
     Box(
-        modifier.shadow(24.dp, CircleShape, ambientColor = Color(0x66000000), spotColor = Color(0x88000000)),
+        modifier
+            .graphicsLayer {
+                compositingStrategy = CompositingStrategy.Offscreen
+                alpha = visibility
+                translationX = -pagerOffset * size.width * 0.28f
+                val expandScale = 1f + lyricsExpandProgress * 0.06f
+                scaleX = expandScale
+                scaleY = expandScale
+            }
+            .drawWithContent {
+                drawContent()
+                drawRect(
+                    brush = Brush.verticalGradient(
+                        0.00f to Color.Black,
+                        0.55f to Color.Black,
+                        0.70f to Color.Black.copy(alpha = 0.78f),
+                        0.83f to Color.Black.copy(alpha = 0.36f),
+                        0.93f to Color.Black.copy(alpha = 0.09f),
+                        1.00f to Color.Transparent,
+                    ),
+                    blendMode = BlendMode.DstIn,
+                )
+            },
         contentAlignment = Alignment.Center,
     ) {
-        Box(Modifier.fillMaxSize().graphicsLayer { rotationZ = angle.value }, contentAlignment = Alignment.Center) {
-            Canvas(Modifier.fillMaxSize()) {
-                val r = size.minDimension / 2
-                drawCircle(Color(0xFF0E0E0E), r)
-                drawCircle(Color(0x33FFFFFF), r - 1.dp.toPx(), style = Stroke(1.dp.toPx()))
-                // 纹路
-                var gr = r * 0.97f
-                while (gr > r * 0.72f) {
-                    drawCircle(Color(0x14FFFFFF), gr, style = Stroke(0.6.dp.toPx()))
-                    gr -= 3.dp.toPx()
+        Crossfade(
+            targetState = coverBitmap,
+            animationSpec = tween(durationMillis = 520, easing = FastOutSlowInEasing),
+            modifier = Modifier.fillMaxSize(),
+            label = "immersiveHeroCover",
+        ) { bmp ->
+            if (bmp != null) {
+                Box(Modifier.fillMaxSize()) {
+                    val dynamicBreath = if (playing) breath * 0.026f else 0f
+                    Image(
+                        bitmap = bmp,
+                        contentDescription = "专辑封面",
+                        contentScale = ContentScale.Crop,
+                        alignment = BiasAlignment(0f, -0.15f),
+                        filterQuality = androidx.compose.ui.graphics.FilterQuality.High,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                val s = playRestScale + dynamicBreath
+                                scaleX = s
+                                scaleY = s
+                                if (playing) {
+                                    translationY = (-0.5f + breath) * 8.dp.toPx()
+                                }
+                            },
+                    )
+                    if (pauseVeilAlpha > 0.005f) {
+                        Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = pauseVeilAlpha)))
+                    }
+                    // 顶部状态栏与「发现 / 歌曲 / 乐库」标签轻柔暗角，保证纯白亮色封面上顶栏依然清晰通透
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(126.dp)
+                            .align(Alignment.TopCenter)
+                            .background(
+                                Brush.verticalGradient(
+                                    0.00f to Color(0x6B04060A),
+                                    0.55f to Color(0x2904060A),
+                                    1.00f to Color.Transparent,
+                                ),
+                            ),
+                    )
                 }
-                // 斜着的一道反光
-                drawCircle(
-                    Brush.linearGradient(listOf(Color.Transparent, Color(0x1AFFFFFF), Color.Transparent), Offset(0f, 0f), Offset(size.width, size.height)),
-                    r,
-                )
+            } else {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    val emblemShape = RoundedCornerShape(28.dp)
+                    Box(
+                        Modifier
+                            .size(116.dp)
+                            .shadow(24.dp, emblemShape, ambientColor = accent.copy(alpha = 0.35f), spotColor = accent.copy(alpha = 0.45f))
+                            .clip(emblemShape)
+                            .background(Color(0x24FFFFFF))
+                            .border(0.75.dp, Color(0x40FFFFFF), emblemShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(AppIcons.MusicNote, null, tint = Color(0xCCFFFFFF), modifier = Modifier.size(48.dp))
+                    }
+                }
             }
-            Box(
-                Modifier.fillMaxSize(0.70f).clip(CircleShape).background(Color(0xFF2A2A2A)).border(3.dp, Color(0xFF050505), CircleShape),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (coverBitmap != null) Image(coverBitmap, "封面", contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                else Icon(AppIcons.MusicNote, null, tint = Color(0xFF777777), modifier = Modifier.size(72.dp))
+        }
+    }
+}
+
+/**
+ * 横屏 / 平板 / TV 端仿 Apple Music 悬浮圆角方形封面卡片：
+ * 播放时以弹簧物理放大至满幅并绽放同色弥散阴影，暂停时优雅微缩，不旋转。
+ */
+@Composable
+private fun AppleMusicAlbumCard(
+    cover: android.graphics.Bitmap?,
+    playing: Boolean,
+    accent: Color,
+    tokens: PlayerSurfaceTokens,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val shape = RoundedCornerShape(20.dp)
+    val coverBitmap = remember(cover) {
+        cover?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }?.asImageBitmap()
+    }
+    val cardScale by animateFloatAsState(
+        targetValue = if (playing) 1f else 0.86f,
+        animationSpec = spring(dampingRatio = 0.76f, stiffness = Spring.StiffnessLow),
+        label = "amCardScale",
+    )
+    val cardElevation by animateDpAsState(
+        targetValue = if (playing) 28.dp else 10.dp,
+        animationSpec = tween(380),
+        label = "amCardShadow",
+    )
+    Box(
+        modifier
+            .graphicsLayer {
+                scaleX = cardScale
+                scaleY = cardScale
+            }
+            .shadow(
+                cardElevation,
+                shape,
+                ambientColor = if (playing) accent.copy(alpha = 0.50f) else Color(0x55000000),
+                spotColor = if (playing) accent.copy(alpha = 0.65f) else Color(0x77000000),
+            )
+            .tvFocusRing(shape, color = tokens.focusRing)
+            .clip(shape)
+            .background(Color(0xFF1A1E28))
+            .border(
+                width = 0.6.dp,
+                brush = Brush.verticalGradient(listOf(tokens.borderTop, tokens.borderBottom)),
+                shape = shape,
+            )
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Crossfade(
+            targetState = coverBitmap,
+            animationSpec = tween(420),
+            modifier = Modifier.fillMaxSize(),
+            label = "amCardCoverCrossfade",
+        ) { bmp ->
+            if (bmp != null) {
+                Image(bmp, "专辑封面", contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+            } else {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Icon(AppIcons.MusicNote, null, tint = tokens.inkSecondary, modifier = Modifier.size(72.dp))
+                }
             }
         }
     }
@@ -1430,19 +1702,19 @@ private fun MusicSeekBar(
 
 // ---------------- 播放按钮 ----------------
 
-/** 播放顺序：顺序播放 → 列表循环 → 单曲循环 → 随机播放 → 无限随机 */
+/** 播放列表抽屉内的播放顺序：顺序播放 → 列表循环 → 单曲循环 → 随机播放 → 相似推荐 */
 private enum class PlayMode(val label: String, val toastLabel: String, val icon: ImageVector) {
     ORDER("顺序播放", "顺序播放", AppIcons.PlaylistPlay),
     LOOP("列表循环", "列表循环", AppIcons.Repeat),
     ONE("单曲循环", "单曲循环", AppIcons.RepeatOne),
     SHUFFLE("随机播放", "随机播放", AppIcons.Shuffle),
-    INFINITE("无限随机", "无限随机 · 自动续播推荐好歌", AppIcons.AllInclusive);
+    INFINITE("相似推荐", "相似推荐 · 自动无限续播相似曲目", AppIcons.AutoAwesome);
 
     fun apply(vm: MusicViewModel) {
         val inf = this == INFINITE
-        val shuf = this == SHUFFLE || inf
+        val shuf = this == SHUFFLE
         val rep = when (this) {
-            ORDER -> Player.REPEAT_MODE_OFF
+            ORDER, INFINITE -> Player.REPEAT_MODE_OFF
             ONE -> Player.REPEAT_MODE_ONE
             else -> Player.REPEAT_MODE_ALL
         }
@@ -1473,6 +1745,68 @@ private fun rememberPlayMode(vm: MusicViewModel, player: Player): Pair<PlayMode,
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun SimilarRecommendButton(
+    active: Boolean,
+    recommending: Boolean,
+    accent: Color,
+    tokens: PlayerSurfaceTokens,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+) {
+    val haptic = LocalHapticFeedback.current
+    val pillShape = RoundedCornerShape(12.dp)
+    val bg by animateColorAsState(
+        targetValue = if (active) tokens.pillSelectedBg else Color.Transparent,
+        animationSpec = tween(260),
+        label = "similarBtnBg",
+    )
+    val tint by animateColorAsState(
+        targetValue = if (active) (if (tokens.isDark) Color.White else accent) else tokens.inkSecondary,
+        animationSpec = tween(260),
+        label = "similarBtnTint",
+    )
+    Box(
+        modifier = Modifier
+            .size(44.dp)
+            .tvFocusRing(pillShape, color = tokens.focusRing)
+            .clip(pillShape)
+            .background(bg)
+            .let { mod ->
+                if (active) {
+                    mod.border(
+                        width = 0.6.dp,
+                        color = accent.copy(alpha = 0.62f),
+                        shape = pillShape,
+                    )
+                } else mod
+            }
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onLongClick()
+                },
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (recommending) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(32.dp),
+                strokeWidth = 1.6.dp,
+                color = accent.copy(alpha = 0.85f),
+            )
+        }
+        Icon(
+            AppIcons.AutoAwesome,
+            contentDescription = if (active) "已开启相似推荐（点击关闭，长按刷新）" else "相似推荐（无限推荐相似曲目）",
+            tint = tint,
+            modifier = Modifier.size(23.dp),
+        )
+    }
+}
+
 @Composable
 private fun PlayControls(
     vm: MusicViewModel,
@@ -1488,10 +1822,10 @@ private fun PlayControls(
     onQueue: () -> Unit,
 ) {
     val mainState by vm.state.collectAsStateWithLifecycle()
-    val (mode, next) = rememberPlayMode(vm, player)
+    val similarActive = mainState.infiniteShuffle
     val hasMultiQueue = mainState.queueVersion >= 0 && vm.queueSize > 1
     val canSkipPrev = activeMusic && hasMultiQueue
-    val canSkipNext = activeMusic && (hasMultiQueue || mode == PlayMode.INFINITE)
+    val canSkipNext = activeMusic && (hasMultiQueue || similarActive)
     val playBtnShadow by animateDpAsState(
         targetValue = if (!tokens.isDark && !weakened) 10.dp else 0.dp,
         animationSpec = tween(320),
@@ -1515,17 +1849,31 @@ private fun PlayControls(
         Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically,
     ) {
-        IconButton(
-            onClick = { onInteract(); onMessage(next().toastLabel) },
-            modifier = Modifier.tvFocusRing(CircleShape, color = tokens.focusRing),
-        ) {
-            Icon(
-                mode.icon,
-                mode.label,
-                tint = if (mode == PlayMode.INFINITE) accent else tokens.inkSecondary,
-                modifier = Modifier.size(25.dp),
-            )
-        }
+        SimilarRecommendButton(
+            active = similarActive,
+            recommending = mainState.similarRecommending,
+            accent = accent,
+            tokens = tokens,
+            onClick = {
+                onInteract()
+                if (!activeMusic) {
+                    onIdlePlay?.invoke()
+                    val on = vm.toggleSimilarRecommend(forceRefreshCurrent = true)
+                    if (on) onMessage("已开启相似推荐 · 正在无限推荐相似曲目")
+                } else {
+                    val on = vm.toggleSimilarRecommend()
+                    onMessage(if (on) "已开启相似推荐 · 正在无限推荐相似曲目" else "已关闭相似推荐")
+                }
+            },
+            onLongClick = {
+                onInteract()
+                if (!activeMusic) {
+                    onIdlePlay?.invoke()
+                }
+                vm.toggleSimilarRecommend(forceRefreshCurrent = true)
+                onMessage("已按当前歌曲刷新相似推荐曲目")
+            },
+        )
         IconButton(
             onClick = {
                 onInteract()

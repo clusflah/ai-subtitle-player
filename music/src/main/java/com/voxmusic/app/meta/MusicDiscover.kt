@@ -1470,14 +1470,17 @@ object MusicRecommendationEngine {
         fun appendNeteaseSimilar() {
             val resolvedNeteaseId = item.neteaseId?.takeIf { it.isNotBlank() } ?: runCatching {
                 val q = listOfNotNull(item.title, item.artist.takeIf { it.isNotBlank() }).joinToString(" ")
-                MusicDiscoverRepository.fetchNeteaseSearch(q, 5).firstOrNull { cand ->
+                MusicDiscoverRepository.fetchNeteaseSearch(q, 6).firstOrNull { cand ->
                     MusicDiscoverRepository.normMusicText(cand.title) == MusicDiscoverRepository.normMusicText(item.title)
                 }?.neteaseId
             }.getOrNull()
             if (!resolvedNeteaseId.isNullOrBlank()) {
                 collected += fetchNeteaseSimiSongs(resolvedNeteaseId)
+                if (collected.size < 18) {
+                    collected += fetchNeteaseSimiPlaylistSongs(resolvedNeteaseId, maxSongs = 22)
+                }
             }
-            if (collected.size < 10 && primaryArtist.isNotEmpty()) {
+            if (collected.size < 12 && primaryArtist.isNotEmpty()) {
                 runCatching { MusicDiscoverRepository.fetchNeteaseSearch(primaryArtist, 14) }
                     .getOrNull()?.let { collected += it }
             }
@@ -1485,34 +1488,34 @@ object MusicRecommendationEngine {
 
         when (sourcePref) {
             MusicDiscoverSource.QQ -> {
+                appendNeteaseSimilar()
                 if (primaryArtist.isNotEmpty()) {
-                    runCatching { MusicDiscoverRepository.fetchQqSearch(primaryArtist, 14) }
+                    runCatching { MusicDiscoverRepository.fetchQqSearch(primaryArtist, 12) }
                         .getOrNull()?.let { collected += it }
                 }
                 if (item.album.isNotBlank()) {
                     runCatching { MusicDiscoverRepository.fetchQqSearch("${item.album} $primaryArtist".trim(), 8) }
                         .getOrNull()?.let { collected += it }
                 }
-                if (collected.size < 10) appendNeteaseSimilar()
             }
             MusicDiscoverSource.APPLE -> {
+                appendNeteaseSimilar()
                 if (primaryArtist.isNotEmpty()) {
-                    runCatching { MusicDiscoverRepository.fetchItunesSearch(primaryArtist, 14) }
+                    runCatching { MusicDiscoverRepository.fetchItunesSearch(primaryArtist, 12) }
                         .getOrNull()?.let { collected += it }
                 }
                 val genreKw = item.genres.firstOrNull()?.takeIf { it.isNotBlank() }
-                if (collected.size < 10 && !genreKw.isNullOrBlank()) {
+                if (collected.size < 14 && !genreKw.isNullOrBlank()) {
                     runCatching { MusicDiscoverRepository.fetchItunesSearch("$genreKw $primaryArtist".trim(), 10) }
                         .getOrNull()?.let { collected += it }
                 }
-                if (collected.size < 10) appendNeteaseSimilar()
             }
             MusicDiscoverSource.NETEASE, MusicDiscoverSource.AUTO -> {
                 appendNeteaseSimilar()
-                if (collected.size < 10 && primaryArtist.isNotEmpty()) {
+                if (collected.size < 12 && primaryArtist.isNotEmpty()) {
                     runCatching { MusicDiscoverRepository.fetchQqSearch(primaryArtist, 10) }
                         .getOrNull()?.let { collected += it }
-                    if (collected.size < 10) {
+                    if (collected.size < 12) {
                         runCatching { MusicDiscoverRepository.fetchItunesSearch(primaryArtist, 10) }
                             .getOrNull()?.let { collected += it }
                     }
@@ -1535,7 +1538,7 @@ object MusicRecommendationEngine {
                 (!item.neteaseId.isNullOrBlank() && cand.neteaseId == item.neteaseId) ||
                 candKey == selfKey ||
                 (candTitleNorm == selfTitleNorm && (primaryArtist.isEmpty() || cand.artist.contains(primaryArtist, ignoreCase = true)))
-        }.take(16)
+        }.take(36)
 
         if (filtered.isNotEmpty()) {
             similarCache[cacheKey] = filtered
@@ -1543,10 +1546,117 @@ object MusicRecommendationEngine {
         filtered
     }
 
+    /**
+     * 为播放页左下角「相似推荐」无限续播获取下一批相似曲目：
+     * 1. 优先命中当前播放曲目的直接相似单曲与同氛围歌单曲目；
+     * 2. 当直接相似曲目已被听过时，自动沿相似节点做二跳扩展（hop），保证无限续播不重样、不断流；
+     * 3. 通过歌手打散重排避免连续刷满同一位歌手的全部作品。
+     */
+    suspend fun fetchInfiniteSimilarBatch(
+        seed: DiscoverItem,
+        sourcePref: MusicDiscoverSource = MusicDiscoverSource.AUTO,
+        excludeKeys: Set<String> = emptySet(),
+        excludeTitlesNorm: Set<String> = emptySet(),
+        limit: Int = 10,
+    ): List<DiscoverItem> = withContext(Dispatchers.IO) {
+        val selfTitleNorm = MusicDiscoverRepository.normMusicText(seed.title)
+        val selfKey = MusicDiscoverRepository.songNormKey(seed.title, seed.artist)
+        val seedPrimaryArtistNorm = MusicDiscoverRepository.normMusicText(
+            seed.artist.split('/', '、', ',', '&', '，').firstOrNull().orEmpty(),
+        )
+
+        fun isExcluded(cand: DiscoverItem): Boolean {
+            val tNorm = MusicDiscoverRepository.normMusicText(cand.title)
+            if (tNorm.isEmpty() || tNorm == selfTitleNorm) return true
+            val key = MusicDiscoverRepository.songNormKey(cand.title, cand.artist)
+            if (key == selfKey || key in excludeKeys) return true
+            if (tNorm in excludeTitlesNorm) return true
+            return false
+        }
+
+        val direct = runCatching { fetchSimilarSongs(seed, sourcePref = sourcePref) }.getOrDefault(emptyList())
+        val freshPool = ArrayList<DiscoverItem>()
+        freshPool += direct.filterNot(::isExcluded)
+
+        if (freshPool.size < limit && direct.isNotEmpty()) {
+            // 二跳相似扩展：优先挑不同歌手的相似曲目继续延展同曲风邻域
+            val hopSeeds = direct.sortedBy { cand ->
+                val candArtistNorm = MusicDiscoverRepository.normMusicText(
+                    cand.artist.split('/', '、', ',', '&', '，').firstOrNull().orEmpty(),
+                )
+                if (candArtistNorm.isNotEmpty() && candArtistNorm == seedPrimaryArtistNorm) 1 else 0
+            }.take(2)
+            for (hop in hopSeeds) {
+                val hopList = runCatching { fetchSimilarSongs(hop, sourcePref = sourcePref) }.getOrDefault(emptyList())
+                freshPool += hopList.filterNot(::isExcluded)
+                if (freshPool.size >= limit * 2) break
+            }
+        }
+
+        if (freshPool.size < 4) {
+            val kw = listOfNotNull(
+                seed.genres.firstOrNull()?.takeIf { it.isNotBlank() },
+                seed.album.takeIf { it.isNotBlank() && it != seed.title },
+                seed.artist.split('/', '、', ',', '&', '，').firstOrNull()?.trim()?.takeIf { it.isNotEmpty() },
+            ).firstOrNull() ?: seed.title
+            val searched = runCatching { MusicDiscoverRepository.search(kw, 20, sourcePref) }.getOrDefault(emptyList())
+            freshPool += searched.filterNot(::isExcluded)
+        }
+
+        val deduped = MusicDiscoverRepository.deduplicateSongs(freshPool)
+        interleaveArtistsForRadio(deduped, seedArtist = seed.artist, limit = limit)
+    }
+
+    /**
+     * 电台级歌手打散：保持高相关度优先的同时避免同一歌手曲目扎堆连播。
+     */
+    internal fun interleaveArtistsForRadio(
+        candidates: List<DiscoverItem>,
+        seedArtist: String = "",
+        limit: Int = 10,
+    ): List<DiscoverItem> {
+        if (candidates.size <= 1 || limit <= 0) return candidates.take(limit.coerceAtLeast(0))
+        val seedArtistNorm = MusicDiscoverRepository.normMusicText(
+            seedArtist.split('/', '、', ',', '&', '，').firstOrNull().orEmpty(),
+        )
+        val remaining = candidates.toMutableList()
+        val result = ArrayList<DiscoverItem>(minOf(limit, candidates.size))
+        var lastArtistNorm = seedArtistNorm
+        var seedArtistCount = 0
+        val maxSameAsSeed = (limit / 3).coerceAtLeast(2)
+
+        while (result.size < limit && remaining.isNotEmpty()) {
+            val pickIdx = remaining.indexOfFirst { item ->
+                val aNorm = MusicDiscoverRepository.normMusicText(
+                    item.artist.split('/', '、', ',', '&', '，').firstOrNull().orEmpty(),
+                )
+                val notConsecutive = aNorm.isEmpty() || aNorm != lastArtistNorm
+                val withinSeedQuota = seedArtistNorm.isEmpty() || aNorm != seedArtistNorm || seedArtistCount < maxSameAsSeed
+                notConsecutive && withinSeedQuota
+            }.takeIf { it >= 0 } ?: remaining.indexOfFirst { item ->
+                val aNorm = MusicDiscoverRepository.normMusicText(
+                    item.artist.split('/', '、', ',', '&', '，').firstOrNull().orEmpty(),
+                )
+                aNorm.isEmpty() || aNorm != lastArtistNorm
+            }.takeIf { it >= 0 } ?: 0
+
+            val chosen = remaining.removeAt(pickIdx)
+            val chosenArtistNorm = MusicDiscoverRepository.normMusicText(
+                chosen.artist.split('/', '、', ',', '&', '，').firstOrNull().orEmpty(),
+            )
+            if (seedArtistNorm.isNotEmpty() && chosenArtistNorm == seedArtistNorm) {
+                seedArtistCount++
+            }
+            lastArtistNorm = chosenArtistNorm
+            result += chosen
+        }
+        return result
+    }
+
     private fun fetchNeteaseSimiSongs(songId: String): List<DiscoverItem> {
         val urls = listOf(
-            "https://music.163.com/api/v1/discovery/simiSong?songid=$songId&limit=16&offset=0",
-            "https://music.163.com/api/discovery/simiSong?songid=$songId&limit=16&offset=0",
+            "https://music.163.com/api/v1/discovery/simiSong?songid=$songId&limit=20&offset=0",
+            "https://music.163.com/api/discovery/simiSong?songid=$songId&limit=20&offset=0",
         )
         for (url in urls) {
             val req = Request.Builder()
@@ -1558,6 +1668,34 @@ object MusicRecommendationEngine {
             val root = runCatching { JSONObject(text) }.getOrNull() ?: continue
             val parsed = root.optJSONArray("songs").objects().mapNotNull(MusicDiscoverRepository::parseNeteaseSongJson)
             if (parsed.isNotEmpty()) return parsed
+        }
+        return emptyList()
+    }
+
+    private fun fetchNeteaseSimiPlaylistSongs(songId: String, maxSongs: Int = 22): List<DiscoverItem> {
+        val urls = listOf(
+            "https://music.163.com/api/discovery/simiPlaylist?songid=$songId&limit=3&offset=0",
+            "https://music.163.com/api/v1/discovery/simiPlaylist?songid=$songId&limit=3&offset=0",
+        )
+        for (url in urls) {
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", BROWSER_UA)
+                .header("Referer", "https://music.163.com/")
+                .build()
+            val text = MusicDiscoverRepository.httpText(req) ?: continue
+            val root = runCatching { JSONObject(text) }.getOrNull() ?: continue
+            val pids = root.optJSONArray("playlists").objects()
+                .mapNotNull { it.optLong("id", 0L).takeIf { id -> id > 0L }?.toString() }
+                .take(2)
+            if (pids.isEmpty()) continue
+            val out = ArrayList<DiscoverItem>()
+            for (pid in pids) {
+                val tracks = runCatching { MusicDiscoverRepository.fetchNeteaseToplist(pid, 24) }.getOrDefault(emptyList())
+                out += tracks.filterNot { it.neteaseId == songId }
+                if (out.size >= maxSongs) break
+            }
+            if (out.isNotEmpty()) return out.take(maxSongs)
         }
         return emptyList()
     }
