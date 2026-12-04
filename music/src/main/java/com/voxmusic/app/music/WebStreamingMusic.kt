@@ -123,6 +123,9 @@ import com.voxmusic.app.ui.Orange
 import com.voxmusic.app.ui.WebMusicServiceIcon
 import com.voxmusic.app.ui.tvFocusRing
 import java.util.concurrent.TimeUnit
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -175,6 +178,18 @@ object WebStreamingMusic {
         val error: String? = null,
     )
 
+    data class FavoriteSyncResult(
+        val attempted: Boolean = false,
+        val synced: Boolean = false,
+        val sourceLabel: String = "",
+        val message: String? = null,
+    )
+
+    internal data class ResolvedStreamingTrack(
+        val service: WebMusicService,
+        val trackId: String,
+    )
+
     private val _loggedIn = MutableStateFlow<Set<WebMusicService>>(emptySet())
     val loggedInServices: StateFlow<Set<WebMusicService>> = _loggedIn.asStateFlow()
 
@@ -182,6 +197,13 @@ object WebStreamingMusic {
     private val pendingRpc = ConcurrentHashMap<String, CompletableDeferred<String>>()
     private val containerChildrenCache = ConcurrentHashMap<String, List<CatalogItem>>()
     private val mergedDiscoverSearchCache = ConcurrentHashMap<String, List<DiscoverItem>>()
+    private val resolvedTrackByUri = ConcurrentHashMap<String, ResolvedStreamingTrack>()
+    private val syncHttp by lazy {
+        AppProxy.builder()
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
 
     @Volatile
     internal var activePlaySeq: Long = 0L
@@ -1083,6 +1105,7 @@ object WebStreamingMusic {
             val isPrimary = candidate == primaryService
             val attemptRes = playOnSingleService(
                 context = context,
+                sourceUri = uriString,
                 service = candidate,
                 effectiveSeq = effectiveSeq,
                 initialTrackId = if (isPrimary) rawTrackId else "",
@@ -1127,6 +1150,7 @@ object WebStreamingMusic {
 
     private suspend fun playOnSingleService(
         context: Context,
+        sourceUri: String,
         service: WebMusicService,
         effectiveSeq: Long,
         initialTrackId: String,
@@ -1224,6 +1248,7 @@ object WebStreamingMusic {
                     coverUrl = meta?.coverUrl,
                 )
                 if (nativeRes.isSuccess) {
+                    recordResolvedTrack(sourceUri, service, trackId)
                     return Result.success(Unit)
                 }
             }
@@ -1282,6 +1307,7 @@ object WebStreamingMusic {
                     playSeq = effectiveSeq,
                 )
                 if (remoteRes.isSuccess) {
+                    recordResolvedTrack(sourceUri, WebMusicService.SPOTIFY, trackId)
                     return Result.success(Unit)
                 }
                 // 客户端联动不可用时，自动无缝回退至下方现有网页 DRM 播放方案
@@ -1325,11 +1351,347 @@ object WebStreamingMusic {
         val obj = runCatching { JSONObject(resp) }.getOrNull()
         val ok = obj?.optBoolean("ok", false) == true
         return if (ok) {
+            val resolvedId = obj?.optString("trackId")?.trim().orEmpty().ifEmpty { trackId }
+            if (resolvedId.isNotEmpty()) {
+                recordResolvedTrack(sourceUri, service, resolvedId)
+            }
             Result.success(Unit)
         } else {
             val err = obj?.optString("error").orEmpty().ifBlank { "无法播放该曲目，请确认账号已开通 ${service.label} 会员或重新登录" }
             Result.failure(IllegalStateException(err))
         }
+    }
+
+    internal fun recordResolvedTrack(uri: String, service: WebMusicService, trackId: String) {
+        val cleanUri = uri.trim()
+        val cleanId = trackId.trim()
+        if (cleanUri.isEmpty() || cleanId.isEmpty()) return
+        resolvedTrackByUri[cleanUri] = ResolvedStreamingTrack(service = service, trackId = cleanId)
+    }
+
+    internal fun resolvedTrackFor(uri: String): ResolvedStreamingTrack? =
+        resolvedTrackByUri[uri.trim()]
+
+    internal fun clearResolvedTracksForTest() {
+        resolvedTrackByUri.clear()
+    }
+
+    internal fun extractTrackIdFromStreamingUri(
+        service: WebMusicService,
+        uriString: String,
+    ): String {
+        val parsed = runCatching { Uri.parse(uriString) }.getOrNull() ?: return ""
+        val hostTrackId = if (parsed.host == "track") {
+            parsed.pathSegments.firstOrNull()?.let(::decodeParam)?.trim().orEmpty()
+        } else {
+            ""
+        }
+        if (hostTrackId.isNotEmpty()) return hostTrackId
+        val rawWebUrl = parsed.getQueryParameter("url")?.let(::decodeParam)?.trim().orEmpty()
+        return extractTrackIdFromWebUrl(service, rawWebUrl)
+    }
+
+    internal fun extractTrackIdFromWebUrl(service: WebMusicService, webUrl: String): String {
+        val u = webUrl.trim()
+        if (u.isEmpty()) return ""
+        return when (service) {
+            WebMusicService.SPOTIFY -> Regex("""/track/([A-Za-z0-9]+)""").find(u)?.groupValues?.getOrNull(1).orEmpty()
+            WebMusicService.YOUTUBE_MUSIC -> Regex("""[?&]v=([A-Za-z0-9_-]{6,})""").find(u)?.groupValues?.getOrNull(1).orEmpty()
+            WebMusicService.APPLE_MUSIC -> {
+                Regex("""[?&]i=(\d+)""").find(u)?.groupValues?.getOrNull(1)
+                    ?: Regex("""/song/(?:[^/]+/)?(\d+)""").find(u)?.groupValues?.getOrNull(1)
+                    ?: ""
+            }
+        }
+    }
+
+    internal fun appleRatingPathForTrack(trackId: String): String {
+        val clean = trackId.trim()
+        val kind = if (clean.startsWith("i.")) "library-songs" else "songs"
+        return "/v1/me/ratings/$kind/${encodeParam(clean)}"
+    }
+
+    internal fun formatFavoriteSyncFeedback(
+        liked: Boolean,
+        result: FavoriteSyncResult,
+        playlistName: String = com.voxmusic.app.media.LIKED_PLAYLIST,
+    ): String {
+        val base = if (liked) "已加入「$playlistName」" else "已从「$playlistName」移除"
+        if (!result.attempted || result.sourceLabel.isBlank()) return base
+        return if (result.synced) {
+            if (liked) "$base，并同步到 ${result.sourceLabel}"
+            else "$base，并同步取消 ${result.sourceLabel} 喜爱"
+        } else {
+            val reason = result.message?.trim().orEmpty()
+            if (reason.isNotEmpty()) "$base（同步到 ${result.sourceLabel} 失败：$reason）"
+            else "$base（未能同步到 ${result.sourceLabel}）"
+        }
+    }
+
+    private fun invalidateServiceLibraryCache(service: WebMusicService) {
+        val prefix = "${service.name}:"
+        containerChildrenCache.keys.removeAll { it.startsWith(prefix) }
+    }
+
+    private suspend fun resolveTrackIdForSync(
+        context: Context,
+        service: WebMusicService,
+        uriString: String,
+        title: String,
+        artist: String,
+        durationMs: Long,
+    ): String {
+        resolvedTrackByUri[uriString]?.takeIf { it.service == service && it.trackId.isNotBlank() }?.let {
+            return it.trackId
+        }
+        val fromUri = if (WebMusicService.fromUri(uriString) == service) {
+            extractTrackIdFromStreamingUri(service, uriString)
+        } else {
+            ""
+        }
+        if (fromUri.isNotEmpty()) {
+            recordResolvedTrack(uriString, service, fromUri)
+            return fromUri
+        }
+        if (title.isBlank()) return ""
+
+        val queries = TrackMatchVerifier.buildSearchQueries(title, artist)
+        val matchedId = when (service) {
+            WebMusicService.YOUTUBE_MUSIC -> {
+                queries.firstNotNullOfOrNull { q ->
+                    runCatching {
+                        TrackMatchVerifier.selectBestCatalogTrack(
+                            candidates = YouTubeMusicApi.search(q),
+                            wantTitle = title,
+                            wantArtist = artist,
+                            wantDurationMs = durationMs,
+                        )?.ratingKey?.takeIf { it.isNotBlank() }
+                    }.getOrNull()
+                }.orEmpty()
+            }
+            WebMusicService.SPOTIFY -> {
+                queries.firstNotNullOfOrNull { q ->
+                    runCatching {
+                        TrackMatchVerifier.selectBestCatalogTrack(
+                            candidates = SpotifyAppRemoteBridge.searchViaOAuth(context, q),
+                            wantTitle = title,
+                            wantArtist = artist,
+                            wantDurationMs = durationMs,
+                        )?.ratingKey?.takeIf { it.isNotBlank() }
+                    }.getOrNull()
+                } ?: if (isWebSpotifyLoggedIn(context)) {
+                    queries.firstNotNullOfOrNull { q ->
+                        runCatching {
+                            val eng = ensureEngine(context, WebMusicService.SPOTIFY)
+                            val raw = eng.callRpc("search", JSONObject().put("query", q), timeoutMs = 9_000L)
+                            TrackMatchVerifier.selectBestCatalogTrack(
+                                candidates = parseCatalogItemsJson(WebMusicService.SPOTIFY, raw),
+                                wantTitle = title,
+                                wantArtist = artist,
+                                wantDurationMs = durationMs,
+                            )?.ratingKey?.takeIf { it.isNotBlank() }
+                        }.getOrNull()
+                    }.orEmpty()
+                } else {
+                    ""
+                }
+            }
+            WebMusicService.APPLE_MUSIC -> {
+                withContext(Dispatchers.IO) {
+                    queries.firstNotNullOfOrNull { q ->
+                        runCatching {
+                            val hits = MusicDiscoverRepository.fetchItunesSearch(q, 8)
+                            TrackMatchVerifier.selectBestDiscoverTrack(
+                                candidates = hits,
+                                wantTitle = title,
+                                wantArtist = artist,
+                                wantDurationMs = durationMs,
+                            )?.let(::extractAppleSongId)?.takeIf { it.isNotBlank() }
+                        }.getOrNull()
+                    }.orEmpty()
+                }
+            }
+        }
+        if (matchedId.isNotEmpty()) {
+            recordResolvedTrack(uriString, service, matchedId)
+        }
+        return matchedId
+    }
+
+    private suspend fun sendAppleRatingNative(
+        path: String,
+        devToken: String,
+        userToken: String,
+        liked: Boolean,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        if (devToken.isBlank() || userToken.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("Apple Music 认证令牌缺失，请重新登录"))
+        }
+        val cleanPath = if (path.startsWith("/")) path else "/$path"
+        val hosts = listOf("https://amp-api.music.apple.com", "https://api.music.apple.com")
+        val jsonMedia = "application/json; charset=utf-8".toMediaType()
+        var lastError = "Apple Music 同步失败"
+        for (host in hosts) {
+            val reqBuilder = Request.Builder()
+                .url("$host$cleanPath")
+                .header("Authorization", "Bearer $devToken")
+                .header("media-user-token", userToken)
+                .header("Origin", "https://music.apple.com")
+                .header("Referer", "https://music.apple.com/")
+                .header("User-Agent", DESKTOP_CHROME_UA)
+            if (liked) {
+                val payload = JSONObject()
+                    .put("type", "rating")
+                    .put("attributes", JSONObject().put("value", 1))
+                    .toString()
+                reqBuilder.put(payload.toRequestBody(jsonMedia))
+            } else {
+                reqBuilder.delete()
+            }
+            val ok = runCatching {
+                syncHttp.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (resp.isSuccessful || resp.code == 204 || (!liked && resp.code == 404)) {
+                        true
+                    } else {
+                        lastError = when (resp.code) {
+                            401, 403 -> "Apple Music 登录已失效，请重新登录"
+                            else -> "Apple Music 返回 HTTP ${resp.code}"
+                        }
+                        false
+                    }
+                }
+            }.getOrElse { e ->
+                lastError = e.message?.takeIf { it.isNotBlank() } ?: "网络异常"
+                false
+            }
+            if (ok) return@withContext Result.success(Unit)
+        }
+        Result.failure(IllegalStateException(lastError))
+    }
+
+    /**
+     * 将红心「我喜欢的音乐」操作同步至当前在线流媒体音乐源（Apple Music / Spotify / YouTube Music）。
+     * 本地歌曲或未登录音源直接返回 `attempted = false`，不产生错误提示。
+     */
+    suspend fun syncTrackFavorite(
+        context: Context,
+        uriString: String,
+        titleHint: String = "",
+        artistHint: String = "",
+        liked: Boolean,
+    ): FavoriteSyncResult {
+        val app = context.applicationContext
+        val resolvedPrev = resolvedTrackByUri[uriString]
+        val service = resolvedPrev?.service ?: WebMusicService.fromUri(uriString)
+            ?: return FavoriteSyncResult(attempted = false)
+
+        val loggedIn = refreshAuthState(app)
+        if (service !in loggedIn) {
+            return FavoriteSyncResult(
+                attempted = true,
+                synced = false,
+                sourceLabel = service.label,
+                message = "尚未登录 ${service.label}",
+            )
+        }
+
+        val parsed = runCatching { Uri.parse(uriString) }.getOrNull()
+        val meta = TrackMetadataRegistry.find(uriString)
+        val title = titleHint.trim()
+            .ifEmpty { parsed?.getQueryParameter("title")?.let(::decodeParam)?.trim().orEmpty() }
+            .ifEmpty { meta?.title?.trim().orEmpty() }
+        val artist = artistHint.trim()
+            .ifEmpty { parsed?.getQueryParameter("artist")?.let(::decodeParam)?.trim().orEmpty() }
+            .ifEmpty { meta?.artist?.trim().orEmpty() }
+        val webUrl = parsed?.getQueryParameter("url")?.let(::decodeParam)?.trim().orEmpty()
+        val durationMs = meta?.durationMs ?: 0L
+
+        val trackId = resolveTrackIdForSync(app, service, uriString, title, artist, durationMs)
+        if (trackId.isEmpty()) {
+            return FavoriteSyncResult(
+                attempted = true,
+                synced = false,
+                sourceLabel = service.label,
+                message = "未能匹配到 ${service.label} 曲目 ID",
+            )
+        }
+
+        val outcome: Result<Unit> = when (service) {
+            WebMusicService.YOUTUBE_MUSIC -> YouTubeMusicApi.setTrackLiked(trackId, liked)
+
+            WebMusicService.SPOTIFY -> {
+                val primary = SpotifyAppRemoteBridge.setTrackLiked(app, trackId, liked)
+                if (primary.isSuccess) {
+                    primary
+                } else if (isWebSpotifyLoggedIn(app)) {
+                    runCatching {
+                        val eng = ensureEngine(app, WebMusicService.SPOTIFY)
+                        val args = JSONObject()
+                            .put("trackId", trackId)
+                            .put("liked", liked)
+                        val raw = eng.callRpc("setLiked", args, timeoutMs = 12_000L)
+                            ?: throw IllegalStateException("Spotify 网页同步超时")
+                        val obj = runCatching { JSONObject(raw) }.getOrNull()
+                        if (obj?.optBoolean("ok", false) != true) {
+                            throw IllegalStateException(obj?.optString("error").orEmpty().ifBlank { "Spotify 网页同步失败" })
+                        }
+                    }.recoverCatching { webErr ->
+                        throw primary.exceptionOrNull() ?: webErr
+                    }
+                } else {
+                    primary
+                }
+            }
+
+            WebMusicService.APPLE_MUSIC -> runCatching {
+                val eng = ensureEngine(app, WebMusicService.APPLE_MUSIC)
+                val args = JSONObject()
+                    .put("trackId", trackId)
+                    .put("liked", liked)
+                    .put("title", title)
+                    .put("artist", artist)
+                    .put("webUrl", webUrl)
+                attachAppleAuthArgs(app, args)
+                val raw = eng.callRpc("setLiked", args, timeoutMs = 14_000L)
+                    ?: throw IllegalStateException("Apple Music 同步超时")
+                val obj = runCatching { JSONObject(raw) }.getOrNull()
+                val resolvedAppleId = obj?.optString("trackId")?.trim().orEmpty()
+                if (resolvedAppleId.isNotEmpty()) {
+                    recordResolvedTrack(uriString, WebMusicService.APPLE_MUSIC, resolvedAppleId)
+                }
+                if (obj?.optBoolean("ok", false) == true) {
+                    Unit
+                } else if (obj?.optBoolean("needNativeFallback", false) == true) {
+                    val path = obj.optString("path").trim().ifEmpty { appleRatingPathForTrack(resolvedAppleId.ifEmpty { trackId }) }
+                    val devTok = obj.optString("devToken").trim()
+                    val userTok = obj.optString("userToken").trim()
+                    sendAppleRatingNative(path, devTok, userTok, liked).getOrThrow()
+                } else {
+                    throw IllegalStateException(
+                        obj?.optString("error").orEmpty().ifBlank { "Apple Music 同步失败" },
+                    )
+                }
+            }
+        }
+
+        return outcome.fold(
+            onSuccess = {
+                invalidateServiceLibraryCache(service)
+                FavoriteSyncResult(
+                    attempted = true,
+                    synced = true,
+                    sourceLabel = service.label,
+                )
+            },
+            onFailure = { err ->
+                FavoriteSyncResult(
+                    attempted = true,
+                    synced = false,
+                    sourceLabel = service.label,
+                    message = err.message?.takeIf { it.isNotBlank() } ?: "请检查网络或重新登录",
+                )
+            },
+        )
     }
 
     fun setPlaying(service: WebMusicService, play: Boolean) {
@@ -3335,7 +3697,7 @@ object WebStreamingMusic {
           } catch (eRetry) {}
         }, 700);
       }
-      return { ok: true };
+      return { ok: true, trackId: trackId };
     }
 
     // 回退路径：通过 Apple Music SPA 跳转单曲页触发官方页面播放器加载并起播
@@ -3358,7 +3720,7 @@ object WebStreamingMusic {
           pauseAllWebMedia();
           return { ok: false, cancelled: true };
         }
-        return { ok: true };
+        return { ok: true, trackId: trackId };
       }
     }
     return { ok: false, error: 'Apple Music 播放器尚未就绪，请重试' };
@@ -3603,11 +3965,11 @@ object WebStreamingMusic {
       if (isPlayCancelled(reqSeq)) return { ok: false, cancelled: true };
       if (devId) {
         if (await trySpotifySpClientPlay(tok, devId, trackId, startPosMs, reqSeq)) {
-          return { ok: true };
+          return { ok: true, trackId: trackId };
         }
         if (isPlayCancelled(reqSeq)) return { ok: false, cancelled: true };
         if (await trySpotifyWebApiPlay(tok, devId, trackId, startPosMs, reqSeq)) {
-          return { ok: true };
+          return { ok: true, trackId: trackId };
         }
         if (isPlayCancelled(reqSeq)) return { ok: false, cancelled: true };
       }
@@ -3618,7 +3980,7 @@ object WebStreamingMusic {
     if (location.pathname.indexOf(targetPath) === 0) {
       var clicked = await clickVerifiedSpotifyTrackPlayBtn(trackId, args && args.title, reqSeq, 4200);
       if (isPlayCancelled(reqSeq)) return { ok: false, cancelled: true };
-      if (clicked) return { ok: true };
+      if (clicked) return { ok: true, trackId: trackId };
     }
 
     try {
@@ -3635,7 +3997,7 @@ object WebStreamingMusic {
         location.assign('https://open.spotify.com/track/' + trackId);
       }
     }, 20);
-    return { ok: true };
+    return { ok: true, trackId: trackId };
   }
 
   var isYouTubeMusic = location.hostname.indexOf('youtube.com') >= 0;
@@ -4384,6 +4746,98 @@ object WebStreamingMusic {
               .concat(((res.playlists && res.playlists.data) || []).map(mapAppleResource))
               .filter(Boolean);
             out = { ok: true, items: merged };
+          } else if (method === 'setLiked') {
+            var likeFlag = !!(args && args.liked);
+            var rawTid = String((args && args.trackId) || '').trim();
+            var devTok = getAppleDevToken(mk);
+            var mut = getAppleUserToken(mk, args);
+            if (!devTok || !mut) {
+              out = { ok: false, error: 'Apple Music 登录状态已失效，请重新登录' };
+            } else {
+              var resolvedTid = rawTid;
+              var urlSf = extractAppleUrlStorefront(args && args.webUrl);
+              if (!resolvedTid || (resolvedTid.indexOf('i.') !== 0 && urlSf && urlSf !== sf)) {
+                resolvedTid = await resolveAppleTrackIdForStorefront(mk, sf, resolvedTid, args);
+              }
+              if (!resolvedTid) {
+                out = { ok: false, error: '未在 Apple Music 中找到对应曲目' };
+              } else {
+                var ratingKind = resolvedTid.indexOf('i.') === 0 ? 'library-songs' : 'songs';
+                var ratingPath = '/v1/me/ratings/' + ratingKind + '/' + encodeURIComponent(resolvedTid);
+                var reqHeaders = {
+                  'authorization': 'Bearer ' + devTok,
+                  'media-user-token': mut
+                };
+                if (window.__voxAppleClientVer) reqHeaders['x-apple-client-version'] = window.__voxAppleClientVer;
+                var fetchInit = likeFlag
+                  ? {
+                      method: 'PUT',
+                      headers: Object.assign({}, reqHeaders, { 'content-type': 'application/json' }),
+                      body: JSON.stringify({ type: 'rating', attributes: { value: 1 } })
+                    }
+                  : {
+                      method: 'DELETE',
+                      headers: reqHeaders
+                    };
+                var done = false;
+                var lastStatus = 0;
+                var hadFetchErr = false;
+                var bases = ['https://amp-api.music.apple.com', 'https://api.music.apple.com'];
+                for (var bi = 0; bi < bases.length && !done; bi++) {
+                  try {
+                    var rr = await fetch(bases[bi] + ratingPath, fetchInit);
+                    lastStatus = rr.status || 0;
+                    if (rr.ok || rr.status === 204 || (!likeFlag && rr.status === 404)) {
+                      done = true;
+                    }
+                  } catch (eFetch) {
+                    hadFetchErr = true;
+                  }
+                }
+                if (!done && resolvedTid.indexOf('i.') !== 0 && lastStatus === 404) {
+                  var eqTid = await resolveAppleTrackIdForStorefront(mk, sf, resolvedTid, args);
+                  if (eqTid && eqTid !== resolvedTid) {
+                    resolvedTid = eqTid;
+                    ratingPath = '/v1/me/ratings/songs/' + encodeURIComponent(resolvedTid);
+                    for (var bi2 = 0; bi2 < bases.length && !done; bi2++) {
+                      try {
+                        var rr2 = await fetch(bases[bi2] + ratingPath, fetchInit);
+                        lastStatus = rr2.status || 0;
+                        if (rr2.ok || rr2.status === 204 || (!likeFlag && rr2.status === 404)) {
+                          done = true;
+                        }
+                      } catch (eFetch2) {
+                        hadFetchErr = true;
+                      }
+                    }
+                  }
+                }
+                if (done) {
+                  out = { ok: true, trackId: resolvedTid };
+                } else if (hadFetchErr || lastStatus === 0) {
+                  out = {
+                    ok: false,
+                    needNativeFallback: true,
+                    path: ratingPath,
+                    trackId: resolvedTid,
+                    devToken: devTok,
+                    userToken: mut
+                  };
+                } else if (lastStatus === 401 || lastStatus === 403) {
+                  out = { ok: false, error: 'Apple Music 登录已失效，请重新登录', trackId: resolvedTid };
+                } else {
+                  out = {
+                    ok: false,
+                    needNativeFallback: true,
+                    path: ratingPath,
+                    trackId: resolvedTid,
+                    devToken: devTok,
+                    userToken: mut,
+                    error: 'Apple Music 返回 HTTP ' + lastStatus
+                  };
+                }
+              }
+            }
           }
         } else if (isSpotify) {
           if (method === 'loadTracks') {
@@ -4445,6 +4899,37 @@ object WebStreamingMusic {
             }
           } else if (method === 'search') {
             out = { ok: true, items: await searchSpotifySmart(args.query || '') };
+          } else if (method === 'setLiked') {
+            var spLike = !!(args && args.liked);
+            var spTid = String((args && args.trackId) || '').replace(/^spotify:track:/i, '').trim();
+            var spTok = await ensureSpotifyToken(10000);
+            if (!spTid) {
+              out = { ok: false, error: '缺少 Spotify 曲目 ID' };
+            } else if (!spTok) {
+              out = { ok: false, error: 'Spotify 网页会话已失效，请重新登录' };
+            } else {
+              var spHdrs = spotifyAuthHeaders(spTok);
+              spHdrs['Content-Type'] = 'application/json';
+              var spOk = false;
+              var spErr = '';
+              try {
+                var spRes = await fetch('https://api.spotify.com/v1/me/tracks?ids=' + encodeURIComponent(spTid), {
+                  method: spLike ? 'PUT' : 'DELETE',
+                  headers: spHdrs,
+                  body: JSON.stringify({ ids: [spTid] })
+                });
+                if (spRes.ok || spRes.status === 204) {
+                  spOk = true;
+                } else {
+                  spErr = spRes.status === 401 || spRes.status === 403
+                    ? 'Spotify 网页权限不足或登录已失效'
+                    : ('Spotify 网页返回 HTTP ' + spRes.status);
+                }
+              } catch (eSp) {
+                spErr = String(eSp && eSp.message ? eSp.message : eSp);
+              }
+              out = spOk ? { ok: true, trackId: spTid } : { ok: false, error: spErr || 'Spotify 同步失败' };
+            }
           }
         }
       } catch (err) {

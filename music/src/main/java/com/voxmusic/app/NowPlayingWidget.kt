@@ -20,6 +20,9 @@ import androidx.media3.common.util.UnstableApi
 import com.voxmusic.app.media.MediaEntry
 import com.voxmusic.app.media.MusicAppStore
 import com.voxmusic.app.music.Lyrics
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 /**
  * 桌面小组件「正在播放」：支持 4×1、2×2、4×2、4×3 自适应布局、同步歌词和播放控制。
@@ -34,8 +37,25 @@ class NowPlayingWidget : AppWidgetProvider() {
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
             ACTION_LIKE -> {
-                currentEntry(context)?.let { MusicAppStore(context).toggleLiked(it) }
+                val entry = currentEntry(context)
+                val nowLiked = entry?.let { MusicAppStore(context).toggleLiked(it) }
                 render(context)
+                if (entry != null && nowLiked != null && com.voxmusic.app.music.WebStreamingMusic.isStreamingUri(entry.uri)) {
+                    val pending = goAsync()
+                    val appCtx = context.applicationContext
+                    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                        try {
+                            com.voxmusic.app.music.WebStreamingMusic.syncTrackFavorite(
+                                context = appCtx,
+                                uriString = entry.uri,
+                                titleHint = entry.displayTitle,
+                                liked = nowLiked,
+                            )
+                        } finally {
+                            pending.finish()
+                        }
+                    }
+                }
             }
             ACTION_TOGGLE, ACTION_PREV, ACTION_NEXT -> {
                 val p = PlaybackService.session?.player ?: run {

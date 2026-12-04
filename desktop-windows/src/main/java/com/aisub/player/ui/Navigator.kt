@@ -10,6 +10,8 @@ sealed interface Screen {
     data object Settings : Screen
     /** 隐藏的文件夹：列表、暂时显示、密码 */
     data object HiddenFolders : Screen
+    /** 下载管理：查看进度、暂停/继续、重试、打开播放、删除 */
+    data object Downloads : Screen
     /** 直播：M3U / TXT 直播源的频道列表 */
     data object Live : Screen
     /** 网页：内置浏览器里看视频，边播边生成 AI 字幕 */

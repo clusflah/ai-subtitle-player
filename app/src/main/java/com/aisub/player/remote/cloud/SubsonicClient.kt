@@ -217,6 +217,14 @@ class SubsonicClient(server: Server) : CloudClient(server), MediaBrowser {
 
     override suspend fun setWatched(ratingKey: String, watched: Boolean) {}
 
+    /** 同步红心喜爱 / 取消喜爱至 Subsonic / Navidrome（star.view / unstar.view）。 */
+    suspend fun setFavorite(ratingKey: String, favorite: Boolean) = withContext(Dispatchers.IO) {
+        val id = ratingKey.removePrefix("tr:").trim()
+        if (id.isEmpty()) throw IOException("缺少 Subsonic 曲目 ID")
+        getSubsonic(if (favorite) "star.view" else "unstar.view", mapOf("id" to id))
+        Unit
+    }
+
     override fun timeline(ratingKey: String, state: String, timeMs: Long, durationMs: Long) {
         val songId = ratingKey.removePrefix("tr:")
         if (songId.isEmpty() || songId.startsWith("al:") || songId.startsWith("ar:")) return

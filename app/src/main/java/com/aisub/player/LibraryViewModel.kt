@@ -330,8 +330,22 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
         if (first != null) addToPlaylist(p.id, first) else reloadStored()
     }
 
-    fun addToPlaylist(id: String, entry: MediaEntry) = editPlaylist(id) { p ->
-        if (p.items.any { it.uri == entry.uri }) p else p.copy(items = p.items + entry)
+    fun addToPlaylist(id: String, entry: MediaEntry) {
+        val target = store.playlists().firstOrNull { it.id == id }
+        val existed = target?.items?.any { it.uri == entry.uri } == true
+        editPlaylist(id) { p ->
+            if (p.items.any { it.uri == entry.uri }) p else p.copy(items = p.items + entry)
+        }
+        if (!existed && target?.name == com.aisub.player.media.LIKED_PLAYLIST) {
+            viewModelScope.launch {
+                com.aisub.player.music.WebStreamingMusic.syncAnyTrackFavorite(
+                    context = getApplication(),
+                    uriString = entry.uri,
+                    titleHint = entry.displayTitle,
+                    liked = true,
+                )
+            }
+        }
     }
 
     /** 新建播放列表并加入多个条目。 */
@@ -354,7 +368,21 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
         else p.copy(items = p.items.toMutableList().also { l -> l.add(j, l.removeAt(i)) })
     }
 
-    fun removeFromPlaylist(id: String, uri: String) = editPlaylist(id) { p -> p.copy(items = p.items.filter { it.uri != uri }) }
+    fun removeFromPlaylist(id: String, uri: String) {
+        val target = store.playlists().firstOrNull { it.id == id }
+        val removed = target?.items?.firstOrNull { it.uri == uri }
+        editPlaylist(id) { p -> p.copy(items = p.items.filter { it.uri != uri }) }
+        if (target?.name == com.aisub.player.media.LIKED_PLAYLIST && removed != null) {
+            viewModelScope.launch {
+                com.aisub.player.music.WebStreamingMusic.syncAnyTrackFavorite(
+                    context = getApplication(),
+                    uriString = removed.uri,
+                    titleHint = removed.displayTitle,
+                    liked = false,
+                )
+            }
+        }
+    }
 
     fun renamePlaylist(id: String, name: String) = editPlaylist(id) { it.copy(name = name) }
 

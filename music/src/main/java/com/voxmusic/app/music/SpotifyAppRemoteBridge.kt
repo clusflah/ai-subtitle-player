@@ -36,7 +36,10 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.FormBody
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.security.MessageDigest
@@ -63,7 +66,7 @@ object SpotifyAppRemoteBridge {
     private const val KEY_PKCE_STATE = "pkce_state"
 
     private const val OAUTH_SCOPES =
-        "app-remote-control user-library-read playlist-read-private playlist-read-collaborative user-read-recently-played user-top-read user-read-playback-state user-modify-playback-state"
+        "app-remote-control user-library-read user-library-modify playlist-read-private playlist-read-collaborative user-read-recently-played user-top-read user-read-playback-state user-modify-playback-state"
 
     data class Status(
         val clientId: String = "",
@@ -430,6 +433,80 @@ object SpotifyAppRemoteBridge {
                 }
             }.getOrNull()
         }
+    }
+
+    internal fun buildLibraryTracksBody(trackId: String): String =
+        JSONObject().put("ids", JSONArray().put(trackId.trim())).toString()
+
+    /**
+     * 同步喜爱 / 取消喜爱到 Spotify「已点赞的歌曲」：
+     * 1. 若已连接或可静默连接本机官方 Spotify 客户端，优先走 `userApi.addToLibrary / removeFromLibrary`（无需重授 OAuth 写权限）；
+     * 2. 回退使用 PKCE OAuth Token 调用官方 Web API `PUT/DELETE /v1/me/tracks`。
+     */
+    suspend fun setTrackLiked(context: Context, trackId: String, liked: Boolean): Result<Unit> {
+        val cleanId = trackId.trim().removePrefix("spotify:track:").trim()
+        if (cleanId.isEmpty()) {
+            return Result.failure(IllegalArgumentException("缺少 Spotify 曲目 ID"))
+        }
+        val spotifyUri = "spotify:track:$cleanId"
+        var remoteFailure: Throwable? = null
+
+        val st = refreshStatus(context)
+        val connectedRemote = activeRemote?.takeIf { it.isConnected }
+            ?: if (st.canAttemptRemotePlayback) {
+                connectRemote(context, showAuthView = false, timeoutMs = 2_800L).getOrNull()
+            } else {
+                null
+            }
+        if (connectedRemote != null) {
+            val remoteRes = withContext(Dispatchers.Main.immediate) {
+                val call = if (liked) {
+                    connectedRemote.userApi.addToLibrary(spotifyUri)
+                } else {
+                    connectedRemote.userApi.removeFromLibrary(spotifyUri)
+                }
+                awaitCallResult(call, 4_500L)
+            }
+            if (remoteRes.isSuccess) {
+                return Result.success(Unit)
+            }
+            remoteFailure = remoteRes.exceptionOrNull()
+        }
+
+        val tok = getValidAccessToken(context)
+        if (!tok.isNullOrBlank()) {
+            val webApiRes = withContext(Dispatchers.IO) {
+                runCatching {
+                    val body = buildLibraryTracksBody(cleanId)
+                        .toRequestBody("application/json; charset=utf-8".toMediaType())
+                    val req = Request.Builder()
+                        .url("https://api.spotify.com/v1/me/tracks")
+                        .header("Authorization", "Bearer $tok")
+                        .apply {
+                            if (liked) put(body) else delete(body)
+                        }
+                        .build()
+                    http.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful || resp.code == 204) return@use
+                        val errText = resp.body?.string().orEmpty()
+                        val errMsg = runCatching {
+                            JSONObject(errText).optJSONObject("error")?.optString("message").orEmpty()
+                        }.getOrDefault("")
+                        when (resp.code) {
+                            401 -> throw IllegalStateException("Spotify 授权已过期，请重新登录")
+                            403 -> throw IllegalStateException("Spotify 缺少写入收藏权限，请在 Spotify 登录页重新点一次授权")
+                            else -> throw IllegalStateException("Spotify 同步失败 (HTTP ${resp.code}${if (errMsg.isNotBlank()) " $errMsg" else ""})")
+                        }
+                    }
+                }
+            }
+            if (webApiRes.isSuccess) return Result.success(Unit)
+            return webApiRes
+        }
+
+        return Result.failure(
+            remoteFailure ?: IllegalStateException("Spotify 客户端未连接且未完成 OAuth 授权"),
+        )
     }
 
     private fun parseWebApiTrack(t: JSONObject?, albumFallback: JSONObject? = null): CatalogItem? {

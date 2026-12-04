@@ -182,6 +182,64 @@ object YouTubeMusicApi {
         resolved
     }
 
+    internal fun buildLikePayload(videoId: String): JSONObject = JSONObject()
+        .put("context", ytWebRemixContext())
+        .put("target", JSONObject().put("videoId", videoId.trim()))
+
+    internal fun likeEndpoint(liked: Boolean): String =
+        if (liked) "like/like" else "like/removelike"
+
+    internal fun parseLikeError(rawJson: String?): String? {
+        if (rawJson.isNullOrBlank()) return null
+        val root = runCatching { JSONObject(rawJson) }.getOrNull() ?: return null
+        val err = root.optJSONObject("error") ?: return null
+        val msg = err.optString("message").trim()
+        val code = err.optInt("code", 0)
+        return msg.ifEmpty { if (code > 0) "HTTP $code" else "接口返回错误" }
+    }
+
+    /** 同步点赞 / 取消点赞到 YouTube Music「已点赞的歌曲」。 */
+    suspend fun setTrackLiked(videoId: String, liked: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
+        val cleanId = videoId.trim()
+        if (cleanId.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("缺少 YouTube Music 曲目 ID"))
+        }
+        val cookies = readCookies()
+        val auth = buildSapisidHash(cookies)
+            ?: return@withContext Result.failure(IllegalStateException("YouTube Music 登录已失效，请重新登录"))
+        val endpoint = likeEndpoint(liked)
+        val payload = buildLikePayload(cleanId)
+        val req = Request.Builder()
+            .url("https://music.youtube.com/youtubei/v1/$endpoint?prettyPrint=false")
+            .header("User-Agent", BROWSER_UA)
+            .header("Origin", "https://music.youtube.com")
+            .header("Referer", "https://music.youtube.com/")
+            .header("X-Origin", "https://music.youtube.com")
+            .header("X-Goog-AuthUser", "0")
+            .header("X-YouTube-Client-Name", "67")
+            .header("X-YouTube-Client-Version", "1.20251110.01.00")
+            .header("Cookie", cookies)
+            .header("Authorization", auth)
+            .post(payload.toString().toRequestBody(JSON_MEDIA))
+            .build()
+        runCatching {
+            http.newCall(req).execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                if (resp.code == 401 || resp.code == 403) {
+                    throw IllegalStateException("YouTube Music 登录态已过期，请重新登录")
+                }
+                if (!resp.isSuccessful) {
+                    val detail = parseLikeError(text) ?: "HTTP ${resp.code}"
+                    throw IllegalStateException("YouTube Music 同步失败（$detail）")
+                }
+                parseLikeError(text)?.let { err ->
+                    throw IllegalStateException("YouTube Music 同步失败（$err）")
+                }
+                Unit
+            }
+        }
+    }
+
     private fun ytInnerTubeRequest(endpoint: String, body: JSONObject, cookies: String): JSONObject? {
         val reqBuilder = Request.Builder()
             .url("https://music.youtube.com/youtubei/v1/$endpoint?prettyPrint=false")

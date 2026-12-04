@@ -692,6 +692,7 @@ fun HomeScreen(
                     onRemoveHistory = lib::removeHistory,
                     onPlayMusic = { list, i -> main.play(list, i); selectTab(Tab.MUSIC) },
                     onOpenPlaylist = { nav.push(Screen.PlaylistDetail(it.id)) },
+                    onDownloads = { nav.push(Screen.Downloads) },
                     onHiddenFolders = { nav.push(Screen.HiddenFolders) },
                     openFavorite = { f ->
                         if (f.serverId == null) nav.push(Screen.LocalFolder(f.path, f.title))
@@ -1509,6 +1510,7 @@ private fun MeTab(
     onRemoveHistory: (String) -> Unit,
     onPlayMusic: (List<MediaEntry>, Int) -> Unit,
     onOpenPlaylist: (Playlist) -> Unit,
+    onDownloads: () -> Unit,
     onHiddenFolders: () -> Unit,
     openFavorite: (FavoriteFolder) -> Unit,
     removeFavorite: (FavoriteFolder) -> Unit,
@@ -1535,9 +1537,14 @@ private fun MeTab(
     }
     val musicHistory = remember(state.history) { state.history.filter { it.entry.isMusic } }
 
-    remember { com.aisub.player.manga.MangaStore.init(context); com.aisub.player.book.BookStore.init(context) }
+    remember {
+        com.aisub.player.manga.MangaStore.init(context)
+        com.aisub.player.book.BookStore.init(context)
+        com.aisub.player.media.Downloads.init(context)
+    }
     val mangaRecent by com.aisub.player.manga.MangaStore.recent.collectAsStateWithLifecycle()
     val bookRecent by com.aisub.player.book.BookStore.recent.collectAsStateWithLifecycle()
+    val downloadTasks by com.aisub.player.media.Downloads.tasks.collectAsStateWithLifecycle()
     val reading = remember(mangaRecent, bookRecent) {
         (mangaRecent.map { r ->
             ReadingItem(
@@ -1656,10 +1663,17 @@ private fun MeTab(
 
         SectionHeader("管理")
         SurfaceCard {
-            ListRow("下载管理", "网盘、WebDAV 下载的文件和进度（系统下载列表）", AppIcons.Download, onClick = {
-                runCatching { context.startActivity(android.content.Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS)) }
-                    .onFailure { android.widget.Toast.makeText(context, "这台设备没有系统下载列表；文件在 Download 文件夹里", android.widget.Toast.LENGTH_LONG).show() }
-            })
+            val activeDl = downloadTasks.count { it.isActive }
+            val pausedDl = downloadTasks.count { it.status == com.aisub.player.media.DownloadStatus.PAUSED }
+            val failedDl = downloadTasks.count { it.status == com.aisub.player.media.DownloadStatus.FAILED }
+            val doneDl = downloadTasks.count { it.status == com.aisub.player.media.DownloadStatus.COMPLETED }
+            val dlSubtitle = buildList {
+                if (activeDl > 0) add("正在下载 $activeDl 个")
+                if (pausedDl > 0) add("已暂停 $pausedDl 个")
+                if (failedDl > 0) add("失败 $failedDl 个")
+                if (doneDl > 0) add("已完成 $doneDl 个")
+            }.joinToString(" · ").ifEmpty { "查看、暂停、继续或删除下载内容" }
+            ListRow("下载管理", dlSubtitle, AppIcons.Download, onClick = onDownloads)
             HorizontalDivider(Modifier.padding(start = 70.dp), color = MaterialTheme.colorScheme.outlineVariant)
             ListRow(
                 "隐藏的文件夹",

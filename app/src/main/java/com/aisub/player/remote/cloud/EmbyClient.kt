@@ -313,6 +313,14 @@ class EmbyClient(server: Server) : CloudClient(server), MediaBrowser {
         Unit
     }
 
+    /** 同步红心喜爱 / 取消喜爱至 Emby / Jellyfin（POST / DELETE /Users/{uid}/FavoriteItems/{id}）。 */
+    suspend fun setFavorite(ratingKey: String, favorite: Boolean) = withContext(Dispatchers.IO) {
+        val cleanId = ratingKey.substringBefore('|').trim()
+        if (cleanId.isEmpty()) throw IOException("缺少 ${server.type.label} 曲目 ID")
+        call("/Users/$uid/FavoriteItems/$cleanId", method = if (favorite) "POST" else "DELETE")
+        Unit
+    }
+
     /** 已经告诉服务器开始播放的条目（之后只报进度） */
     private val started = java.util.Collections.synchronizedSet(HashSet<String>())
 

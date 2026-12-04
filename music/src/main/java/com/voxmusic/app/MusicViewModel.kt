@@ -582,17 +582,54 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------- 喜欢、自建歌单与历史 ----------------
 
+    private val favoriteSyncJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
+
+    private fun syncFavoriteToSourceAsync(
+        entry: MediaEntry,
+        liked: Boolean,
+        titleHint: String = "",
+        artistHint: String = "",
+        onSyncResult: ((Boolean, WebStreamingMusic.FavoriteSyncResult) -> Unit)? = null,
+    ) {
+        val uri = entry.uri
+        favoriteSyncJobs.remove(uri)?.cancel()
+        val job = viewModelScope.launch {
+            val result = WebStreamingMusic.syncTrackFavorite(
+                context = getApplication(),
+                uriString = uri,
+                titleHint = titleHint.ifBlank { entry.displayTitle },
+                artistHint = artistHint,
+                liked = liked,
+            )
+            onSyncResult?.invoke(liked, result)
+        }
+        favoriteSyncJobs[uri] = job
+        job.invokeOnCompletion { favoriteSyncJobs.remove(uri, job) }
+    }
+
     fun isLiked(uri: String): Boolean = store.isLiked(uri)
 
-    fun toggleLiked(): Boolean {
+    fun toggleLiked(onSyncResult: ((Boolean, WebStreamingMusic.FavoriteSyncResult) -> Unit)? = null): Boolean {
         val cur = _state.value.current ?: return false
         val now = store.toggleLiked(cur)
         refreshLibraryStore()
         NowPlayingWidget.refresh(getApplication())
+        val tags = music.state.value.tags
+        syncFavoriteToSourceAsync(
+            entry = cur,
+            liked = now,
+            titleHint = tags?.title?.takeIf { it.isNotBlank() } ?: cur.displayTitle,
+            artistHint = tags?.artist.orEmpty(),
+            onSyncResult = onSyncResult,
+        )
         return now
     }
 
-    fun addCurrentToPlaylist(playlistId: String?, newName: String? = null) {
+    fun addCurrentToPlaylist(
+        playlistId: String?,
+        newName: String? = null,
+        onSyncResult: ((Boolean, WebStreamingMusic.FavoriteSyncResult) -> Unit)? = null,
+    ) {
         val cur = _state.value.current ?: return
         val list = store.playlists().toMutableList()
         val target = if (playlistId != null) {
@@ -602,13 +639,28 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
             store.createPlaylist(name)
         } ?: return
         val latest = store.playlists()
+        var added = false
         val updated = latest.map { p ->
             if (p.id != target.id) p
             else if (p.items.any { it.uri == cur.uri }) p
-            else p.copy(items = listOf(cur) + p.items, updatedAt = System.currentTimeMillis())
+            else {
+                added = true
+                p.copy(items = listOf(cur) + p.items, updatedAt = System.currentTimeMillis())
+            }
         }
         store.savePlaylists(updated)
         refreshLibraryStore()
+        if (added && target.name == LIKED_PLAYLIST) {
+            NowPlayingWidget.refresh(getApplication())
+            val tags = music.state.value.tags
+            syncFavoriteToSourceAsync(
+                entry = cur,
+                liked = true,
+                titleHint = tags?.title?.takeIf { it.isNotBlank() } ?: cur.displayTitle,
+                artistHint = tags?.artist.orEmpty(),
+                onSyncResult = onSyncResult,
+            )
+        }
     }
 
     fun createPlaylist(name: String) {
@@ -623,12 +675,19 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun removeFromPlaylist(playlistId: String, uri: String) {
-        val updated = store.playlists().map { p ->
+        val all = store.playlists()
+        val target = all.firstOrNull { it.id == playlistId }
+        val removed = target?.items?.firstOrNull { it.uri == uri }
+        val updated = all.map { p ->
             if (p.id == playlistId) p.copy(items = p.items.filterNot { it.uri == uri }, updatedAt = System.currentTimeMillis())
             else p
         }
         store.savePlaylists(updated)
         refreshLibraryStore()
+        if (target?.name == LIKED_PLAYLIST && removed != null) {
+            NowPlayingWidget.refresh(getApplication())
+            syncFavoriteToSourceAsync(entry = removed, liked = false)
+        }
     }
 
     fun removeHistory(uri: String) {

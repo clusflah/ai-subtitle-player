@@ -31,7 +31,11 @@ class PlexClient(server: Server) : CloudClient(server), MediaBrowser {
         return (listOfNotNull(baseUrl) + (0 until arr.length()).map { arr.getString(it) }).distinct()
     }
 
-    private fun get(path: String): JSONObject {
+    private fun get(path: String): JSONObject = request(path, method = "GET")
+
+    private fun put(path: String): JSONObject = request(path, method = "PUT")
+
+    private fun request(path: String, method: String): JSONObject {
         var last: Exception? = null
         for (base in connections()) {
             try {
@@ -41,12 +45,17 @@ class PlexClient(server: Server) : CloudClient(server), MediaBrowser {
                     // 服务器的「正在播放」和设备列表里显示这些
                     .header("X-Plex-Product", PRODUCT)
                     .header("X-Plex-Platform", "Android")
-                    .header("X-Plex-Device-Name", android.os.Build.MODEL)
+                    .header("X-Plex-Device-Name", android.os.Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android")
                     .header("X-Plex-Language", "zh")
+                    .apply {
+                        if (method == "PUT") put(okhttp3.FormBody.Builder().build())
+                    }
                     .build()
                 val started = System.currentTimeMillis()
                 val json = probeHttp.newCall(req).execute().use { resp ->
-                    android.util.Log.d("Voxtitle", "Plex ${path.substringBefore('?')} → ${resp.code}，${System.currentTimeMillis() - started}ms")
+                    runCatching {
+                        android.util.Log.d("Voxtitle", "Plex $method ${path.substringBefore('?')} → ${resp.code}，${System.currentTimeMillis() - started}ms")
+                    }
                     if (resp.code == 401) throw PlexHttpError(401, "Plex 登录已失效，请重新登录")
                     if (!resp.isSuccessful) {
                         // 服务器已正常响应（含 X-Plex-Protocol 头）但返回 400/404：说明连接畅通、仅该条目/媒体库已失效，无需轮询其他地址
@@ -415,6 +424,16 @@ class PlexClient(server: Server) : CloudClient(server), MediaBrowser {
     /** 标为已看 / 未看（剧集、季会连带所有集） */
     override suspend fun setWatched(ratingKey: String, watched: Boolean) = withContext(Dispatchers.IO) {
         get("/:/${if (watched) "scrobble" else "unscrobble"}?identifier=com.plexapp.plugins.library&key=$ratingKey")
+        Unit
+    }
+
+    /** 同步红心喜爱 / 取消喜爱至 Plex（5 星 rating=10 对应「❤️ Tracks」，取消清除评分 rating=-1）。 */
+    suspend fun setFavorite(ratingKey: String, favorite: Boolean) = withContext(Dispatchers.IO) {
+        val cleanKey = ratingKey.trim()
+        if (cleanKey.isEmpty()) throw IOException("缺少 Plex 曲目 ratingKey")
+        val rating = if (favorite) 10 else -1
+        val encodedKey = java.net.URLEncoder.encode(cleanKey, "UTF-8")
+        put("/:/rate?identifier=com.plexapp.plugins.library&key=$encodedKey&rating=$rating")
         Unit
     }
 

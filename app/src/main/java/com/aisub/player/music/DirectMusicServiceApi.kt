@@ -277,6 +277,324 @@ object DirectMusicServiceApi {
         }
     }
 
+    /** 同步喜爱 / 取消喜爱至 YouTube Music、网易云音乐、QQ音乐。 */
+    suspend fun setTrackLiked(
+        service: WebMusicService,
+        trackId: String,
+        liked: Boolean,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val cleanId = trackId.trim()
+        if (cleanId.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("缺少 ${service.label} 曲目 ID"))
+        }
+        val cookies = readCookiesFor(service)
+        when (service) {
+            WebMusicService.YOUTUBE_MUSIC -> setYouTubeTrackLiked(cookies, cleanId, liked)
+            WebMusicService.NETEASE_MUSIC -> setNetEaseTrackLiked(cookies, cleanId, liked)
+            WebMusicService.QQ_MUSIC -> setQqTrackLiked(cookies, cleanId, liked)
+            else -> Result.failure(UnsupportedOperationException("不支持的服务: ${service.label}"))
+        }
+    }
+
+    internal fun buildYouTubeLikePayload(videoId: String): JSONObject = JSONObject()
+        .put("context", ytWebRemixContext())
+        .put("target", JSONObject().put("videoId", videoId.trim()))
+
+    internal fun youtubeLikeEndpoint(liked: Boolean): String =
+        if (liked) "like/like" else "like/removelike"
+
+    internal fun parseYouTubeError(rawJson: String?): String? {
+        if (rawJson.isNullOrBlank()) return null
+        val root = runCatching { JSONObject(rawJson) }.getOrNull() ?: return null
+        val err = root.optJSONObject("error") ?: return null
+        val msg = err.optString("message").trim()
+        val code = err.optInt("code", 0)
+        return msg.ifEmpty { if (code > 0) "HTTP $code" else "接口返回错误" }
+    }
+
+    private fun setYouTubeTrackLiked(cookies: String, videoId: String, liked: Boolean): Result<Unit> {
+        val auth = buildSapisidHash(cookies)
+            ?: return Result.failure(IllegalStateException("YouTube Music 登录已失效，请重新登录"))
+        val endpoint = youtubeLikeEndpoint(liked)
+        val payload = buildYouTubeLikePayload(videoId)
+        val req = Request.Builder()
+            .url("https://music.youtube.com/youtubei/v1/$endpoint?prettyPrint=false")
+            .header("User-Agent", BROWSER_UA)
+            .header("Origin", "https://music.youtube.com")
+            .header("Referer", "https://music.youtube.com/")
+            .header("X-Origin", "https://music.youtube.com")
+            .header("X-Goog-AuthUser", "0")
+            .header("X-YouTube-Client-Name", "67")
+            .header("X-YouTube-Client-Version", "1.20251110.01.00")
+            .header("Cookie", cookies)
+            .header("Authorization", auth)
+            .post(payload.toString().toRequestBody(JSON_MEDIA))
+            .build()
+        return runCatching {
+            http.newCall(req).execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                if (resp.code == 401 || resp.code == 403) {
+                    throw IllegalStateException("YouTube Music 登录态已过期，请重新登录")
+                }
+                if (!resp.isSuccessful) {
+                    val detail = parseYouTubeError(text) ?: "HTTP ${resp.code}"
+                    throw IllegalStateException("YouTube Music 同步失败（$detail）")
+                }
+                parseYouTubeError(text)?.let { err ->
+                    throw IllegalStateException("YouTube Music 同步失败（$err）")
+                }
+                Unit
+            }
+        }
+    }
+
+    internal fun isNetEaseLikeSuccess(root: JSONObject?, liked: Boolean): Boolean {
+        if (root == null) return false
+        val code = root.optInt("code", -1)
+        return code == 200 || (liked && code == 502)
+    }
+
+    private fun setNetEaseTrackLiked(cookies: String, songId: String, liked: Boolean): Result<Unit> {
+        val musicU = WebStreamingMusic.extractCookieValue(cookies, "MUSIC_U")
+        if (musicU.isNullOrBlank()) {
+            return Result.failure(IllegalStateException("网易云音乐登录已失效，请重新登录"))
+        }
+        val csrf = WebStreamingMusic.extractCookieValue(cookies, "__csrf").orEmpty()
+        val likeUrl = "https://music.163.com/api/radio/like".toHttpUrl().newBuilder()
+            .addQueryParameter("alg", "itembased")
+            .addQueryParameter("trackId", songId)
+            .addQueryParameter("like", liked.toString())
+            .addQueryParameter("time", "0")
+            .apply { if (csrf.isNotEmpty()) addQueryParameter("csrf_token", csrf) }
+            .build()
+        val likeBody = FormBody.Builder()
+            .add("trackId", songId)
+            .add("like", liked.toString())
+            .add("alg", "itembased")
+            .add("time", "0")
+            .apply { if (csrf.isNotEmpty()) add("csrf_token", csrf) }
+            .build()
+        val likeReq = Request.Builder()
+            .url(likeUrl)
+            .header("User-Agent", BROWSER_UA)
+            .header("Referer", "https://music.163.com/")
+            .header("Origin", "https://music.163.com")
+            .header("Cookie", neteaseCookieHeader(cookies))
+            .post(likeBody)
+            .build()
+        val primaryJson = httpText(likeReq)?.let { runCatching { JSONObject(it) }.getOrNull() }
+        if (isNetEaseLikeSuccess(primaryJson, liked)) {
+            return Result.success(Unit)
+        }
+
+        // 兜底：直接向账号的「我喜欢的音乐」歌单（specialType == 5，已排在列表首位）执行增删曲目
+        val favPid = loadNetEasePlaylists(cookies).firstOrNull()?.ratingKey?.substringAfter('|')?.trim().orEmpty()
+        if (favPid.isNotEmpty()) {
+            val plUrl = "https://music.163.com/api/playlist/tracks".toHttpUrl().newBuilder()
+                .apply { if (csrf.isNotEmpty()) addQueryParameter("csrf_token", csrf) }
+                .build()
+            val plBody = FormBody.Builder()
+                .add("op", if (liked) "add" else "del")
+                .add("pid", favPid)
+                .add("trackIds", "[$songId]")
+                .apply { if (csrf.isNotEmpty()) add("csrf_token", csrf) }
+                .build()
+            val plReq = Request.Builder()
+                .url(plUrl)
+                .header("User-Agent", BROWSER_UA)
+                .header("Referer", "https://music.163.com/")
+                .header("Origin", "https://music.163.com")
+                .header("Cookie", neteaseCookieHeader(cookies))
+                .post(plBody)
+                .build()
+            val plJson = httpText(plReq)?.let { runCatching { JSONObject(it) }.getOrNull() }
+            if (isNetEaseLikeSuccess(plJson, liked)) {
+                return Result.success(Unit)
+            }
+            val plCode = plJson?.optInt("code", -1) ?: -1
+            if (plCode == 301) {
+                return Result.failure(IllegalStateException("网易云音乐登录态已失效，请重新登录"))
+            }
+        }
+
+        val errCode = primaryJson?.optInt("code", -1) ?: -1
+        val errMsg = primaryJson?.optString("message")?.trim().orEmpty()
+            .ifEmpty { primaryJson?.optString("msg")?.trim().orEmpty() }
+        return Result.failure(
+            IllegalStateException(
+                when {
+                    errCode == 301 -> "网易云音乐登录态已失效，请重新登录"
+                    errMsg.isNotEmpty() -> "网易云音乐同步失败（$errMsg）"
+                    errCode > 0 -> "网易云音乐同步失败（错误码 $errCode）"
+                    else -> "网易云音乐同步失败，请检查网络或重新登录"
+                },
+            ),
+        )
+    }
+
+    internal fun buildQqFavoriteWritePayload(
+        numericSongId: Long,
+        liked: Boolean,
+        cookies: String,
+    ): JSONObject = JSONObject()
+        .put(
+            "req_0",
+            JSONObject()
+                .put("module", "music.musicasset.PlaylistBaseWrite")
+                .put("method", if (liked) "AddSongToPlaylist" else "DelSongFromPlaylist")
+                .put(
+                    "param",
+                    JSONObject()
+                        .put("dirId", 201)
+                        .put(
+                            "v_songInfo",
+                            JSONArray().put(
+                                JSONObject()
+                                    .put("songType", 0)
+                                    .put("songId", numericSongId),
+                            ),
+                        ),
+                ),
+        )
+        .put("comm", qqComm(cookies))
+
+    internal fun isQqWriteSuccess(root: JSONObject?): Boolean {
+        if (root == null) return false
+        if (root.optInt("code", -1) != 0) return false
+        val req0 = root.optJSONObject("req_0") ?: return true
+        val reqCode = req0.optInt("code", -1)
+        if (reqCode != 0) return false
+        val data = req0.optJSONObject("data") ?: return true
+        val dataCode = data.optInt("code", 0)
+        return dataCode == 0 || dataCode == 200
+    }
+
+    private fun resolveQqNumericSongId(cookies: String, songIdOrMid: String): Long? {
+        songIdOrMid.trim().toLongOrNull()?.takeIf { it > 0L }?.let { return it }
+        val mid = songIdOrMid.trim()
+        if (mid.isEmpty()) return null
+        val detailPayload = JSONObject()
+            .put(
+                "req_0",
+                JSONObject()
+                    .put("module", "music.pf_song_detail_svr")
+                    .put("method", "get_song_detail_yqq")
+                    .put("param", JSONObject().put("song_mid", mid).put("song_type", 0)),
+            )
+            .put("comm", qqComm(cookies))
+        qqMusicuRequest(detailPayload, cookies)
+            ?.optJSONObject("req_0")
+            ?.optJSONObject("data")
+            ?.optJSONObject("track_info")
+            ?.optLong("id", 0L)
+            ?.takeIf { it > 0L }
+            ?.let { return it }
+
+        val legacyUrl = "https://c.y.qq.com/v8/fcg-bin/fcg_play_single_song.fcg".toHttpUrl().newBuilder()
+            .addQueryParameter("songmid", mid)
+            .addQueryParameter("format", "json")
+            .build()
+        val legacyText = httpText(
+            Request.Builder()
+                .url(legacyUrl)
+                .header("User-Agent", BROWSER_UA)
+                .header("Referer", "https://y.qq.com/")
+                .apply { if (cookies.isNotBlank()) header("Cookie", cookies) }
+                .build(),
+        )
+        return legacyText?.let { runCatching { JSONObject(it) }.getOrNull() }
+            ?.optJSONArray("data")?.optJSONObject(0)
+            ?.optLong("id", 0L)
+            ?.takeIf { it > 0L }
+    }
+
+    private fun setQqTrackLiked(cookies: String, songIdOrMid: String, liked: Boolean): Result<Unit> {
+        val (uin, key) = extractQqUinAndKey(cookies)
+        if (uin == "0" || key.isBlank()) {
+            return Result.failure(IllegalStateException("QQ音乐登录态已失效，请重新登录"))
+        }
+        val gtk = qqGtk(cookies)
+        val numericId = resolveQqNumericSongId(cookies, songIdOrMid)
+        if (numericId != null) {
+            val payload = buildQqFavoriteWritePayload(numericId, liked, cookies)
+            val resp = qqMusicuRequest(payload, cookies)
+            if (isQqWriteSuccess(resp)) {
+                return Result.success(Unit)
+            }
+        }
+
+        // 兜底：传统 QQ 音乐歌单写接口（dirid=201 对应「我喜欢」）
+        val fallbackReq = if (liked) {
+            val body = FormBody.Builder()
+                .add("loginUin", uin)
+                .add("hostUin", "0")
+                .add("format", "json")
+                .add("inCharset", "utf8")
+                .add("outCharset", "utf-8")
+                .add("notice", "0")
+                .add("platform", "yqq.post")
+                .add("needNewCode", "0")
+                .add("uin", uin)
+                .add("midlist", songIdOrMid)
+                .add("typelist", "13")
+                .add("dirid", "201")
+                .add("addtype", "")
+                .add("formsender", "4")
+                .add("source", "153")
+                .add("r2", "0")
+                .add("r3", "1")
+                .add("utf8", "1")
+                .add("g_tk", gtk.toString())
+                .build()
+            Request.Builder()
+                .url("https://c.y.qq.com/splcloud/fcgi-bin/fcg_music_add2songdir.fcg?g_tk=$gtk")
+                .header("User-Agent", BROWSER_UA)
+                .header("Referer", "https://y.qq.com/")
+                .header("Origin", "https://y.qq.com")
+                .header("Cookie", cookies)
+                .post(body)
+                .build()
+        } else if (numericId != null) {
+            val body = FormBody.Builder()
+                .add("loginUin", uin)
+                .add("hostUin", "0")
+                .add("format", "json")
+                .add("inCharset", "utf8")
+                .add("outCharset", "utf-8")
+                .add("notice", "0")
+                .add("platform", "yqq.post")
+                .add("needNewCode", "0")
+                .add("uin", uin)
+                .add("dirid", "201")
+                .add("ids", numericId.toString())
+                .add("source", "103")
+                .add("types", "3")
+                .add("formsender", "4")
+                .add("flag", "2")
+                .add("utf8", "1")
+                .add("from", "3")
+                .add("g_tk", gtk.toString())
+                .build()
+            Request.Builder()
+                .url("https://c.y.qq.com/qzone/fcg-bin/fcg_music_delbatchsong.fcg?g_tk=$gtk")
+                .header("User-Agent", BROWSER_UA)
+                .header("Referer", "https://y.qq.com/")
+                .header("Origin", "https://y.qq.com")
+                .header("Cookie", cookies)
+                .post(body)
+                .build()
+        } else {
+            null
+        }
+        if (fallbackReq != null) {
+            val fbJson = httpText(fallbackReq)?.let { runCatching { JSONObject(it) }.getOrNull() }
+            if (fbJson?.optInt("code", -1) == 0) {
+                return Result.success(Unit)
+            }
+        }
+        return Result.failure(IllegalStateException("QQ音乐同步失败，可能需要重新登录 QQ 音乐"))
+    }
+
     // =========================================================================
     // 2. YouTube Music (InnerTube WEB_REMIX + ANDROID_MUSIC / IOS_MUSIC)
     // =========================================================================

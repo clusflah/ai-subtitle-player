@@ -14,6 +14,9 @@ import android.view.View
 import android.widget.RemoteViews
 import androidx.media3.common.Player
 import com.aisub.player.music.Lyrics
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 /**
  * 桌面小组件「正在播放」，按大小换布局（见 [Size]）：
@@ -34,8 +37,28 @@ class NowPlayingWidget : AppWidgetProvider() {
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
             ACTION_LIKE -> {
-                currentEntry(context)?.let { com.aisub.player.media.AppStore(context).toggleLiked(it) }
+                val entry = currentEntry(context)
+                val nowLiked = entry?.let { com.aisub.player.media.AppStore(context).toggleLiked(it) }
                 render(context)
+                if (entry != null && nowLiked != null &&
+                    (com.aisub.player.music.WebStreamingMusic.isStreamingUri(entry.uri) ||
+                        com.aisub.player.remote.cloud.CloudRegistry.isCloud(entry.uri))
+                ) {
+                    val pending = goAsync()
+                    val appCtx = context.applicationContext
+                    CoroutineScope(Dispatchers.IO).launch {
+                        try {
+                            com.aisub.player.music.WebStreamingMusic.syncAnyTrackFavorite(
+                                context = appCtx,
+                                uriString = entry.uri,
+                                titleHint = entry.displayTitle,
+                                liked = nowLiked,
+                            )
+                        } finally {
+                            pending.finish()
+                        }
+                    }
+                }
             }
             ACTION_TOGGLE, ACTION_PREV, ACTION_NEXT -> {
                 // 应用已经被系统结束、小组件还停在之前的样子：点播放就在后台接着放，其他按钮只刷新小组件

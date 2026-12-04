@@ -3117,11 +3117,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     progress(p, p.detail.takeIf { p.stage == LinkStage.DOWNLOAD && it.isNotEmpty() && '%' !in it })
                 }
                 progress(LinkProgress(LinkStage.SAVE, 0f), result.title)
+                val savedSize = result.video.length().coerceAtLeast(0L)
+                val savedExt = result.video.extension.ifEmpty { "mp4" }
                 val uri = withContext(Dispatchers.IO) {
                     com.aisub.player.download.MovieSaver.save(app, result.video, result.title) { f ->
                         progress(LinkProgress(LinkStage.SAVE, f))
                     }
                 }
+                com.aisub.player.media.Downloads.recordExternalCompleted(
+                    context = app,
+                    name = "${result.title}.$savedExt",
+                    sourceUrl = url,
+                    savedUri = uri.toString(),
+                    localPath = if (uri.scheme == "file") uri.path else null,
+                    sizeBytes = savedSize,
+                    source = com.aisub.player.media.DownloadSource.LINK,
+                )
 
                 progress(LinkProgress(LinkStage.SUBTITLE, null))
                 val cues = withContext(Dispatchers.IO) {

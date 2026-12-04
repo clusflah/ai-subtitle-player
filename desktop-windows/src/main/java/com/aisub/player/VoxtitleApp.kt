@@ -21,6 +21,8 @@ class VoxtitleApp : Application() {
         val store = AppStore(this)
         CloudRegistry.serverLookup = { id -> store.servers().firstOrNull { it.id == id } }
         CloudRegistry.serverSaver = { server -> store.updateServerCredentials(server) }
+        // 初始化应用内下载管理器
+        com.aisub.player.media.Downloads.init(this)
         // 连上 / 断开网络后重新判断走内网还是外网
         getSystemService(ConnectivityManager::class.java)?.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) = Endpoints.invalidate()

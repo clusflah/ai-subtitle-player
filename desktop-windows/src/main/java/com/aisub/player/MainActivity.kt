@@ -182,6 +182,14 @@ class MainActivity : ComponentActivity() {
                         Screen.Player -> PlayerScreen(main, onBack = back, onOpenSettings = { nav.push(Screen.Settings) }, lib = lib)
                         Screen.Settings -> SettingsScreen(main, onBack = { nav.pop() })
                         Screen.HiddenFolders -> com.aisub.player.ui.HiddenFoldersScreen(lib, back)
+                        Screen.Downloads -> com.aisub.player.ui.DownloadsScreen(
+                            main = main,
+                            onBack = back,
+                            play = play,
+                            openImages = { images, i -> nav.push(Screen.ImageViewer(null, images, i)) },
+                            openManga = { nav.push(Screen.MangaRead(it)) },
+                            openLinkProgress = { if (nav.current != Screen.Link) nav.push(Screen.Link) },
+                        )
                         Screen.Link -> LinkScreen(
                             main, onBack = { nav.pop() },
                             onDone = {
@@ -229,6 +237,7 @@ class MainActivity : ComponentActivity() {
                             },
                             openImages = { images, i -> nav.push(Screen.ImageViewer(screen.serverId, images, i)) },
                             openManga = { nav.push(Screen.MangaRead(it)) },
+                            openDownloads = { nav.push(Screen.Downloads) },
                             parentPath = nav.stack.filterIsInstance<Screen.Remote>().dropLast(1).lastOrNull()?.takeIf { it.serverId == screen.serverId }?.path,
                             settings = ui.settings,
                         )

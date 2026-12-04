@@ -307,8 +307,19 @@ fun MusicView(
     var liked by remember(effectiveEntry?.uri) { mutableStateOf(effectiveEntry?.let { vm.isLiked(it.uri) } == true) }
     val toggleLike = {
         if (effectiveEntry != null) {
-            liked = vm.toggleLiked()
-            onMessage(if (liked) "已加入「${MusicViewModel.LIKED_PLAYLIST}」" else "已从「${MusicViewModel.LIKED_PLAYLIST}」移除")
+            val nowLiked = vm.toggleLiked { syncedLiked, syncRes ->
+                if (syncRes.attempted) {
+                    onMessage(
+                        com.voxmusic.app.music.WebStreamingMusic.formatFavoriteSyncFeedback(
+                            liked = syncedLiked,
+                            result = syncRes,
+                            playlistName = MusicViewModel.LIKED_PLAYLIST,
+                        ),
+                    )
+                }
+            }
+            liked = nowLiked
+            onMessage(if (nowLiked) "已加入「${MusicViewModel.LIKED_PLAYLIST}」" else "已从「${MusicViewModel.LIKED_PLAYLIST}」移除")
         } else {
             onMessage("开始播放歌曲后即可加入我喜欢的音乐")
         }

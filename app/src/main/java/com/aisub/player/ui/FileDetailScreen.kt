@@ -228,8 +228,9 @@ fun FileDetailScreen(
     fun download() {
         scope.launch {
             try {
-                Downloads.enqueue(context, listOf(Downloads.Job(item, "")))
-                Toast.makeText(context, "已加入下载，保存到 Download/${Downloads.ROOT}", Toast.LENGTH_LONG).show()
+                val n = Downloads.enqueue(context, listOf(Downloads.Job(item, "")))
+                val msg = if (n > 0) "已加入下载队列，可在「我的 → 下载管理」查看进度" else "该文件已在下载队列中"
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
             } catch (e: Exception) {
                 Toast.makeText(context, "下载失败：${e.message ?: e}", Toast.LENGTH_LONG).show()
             }

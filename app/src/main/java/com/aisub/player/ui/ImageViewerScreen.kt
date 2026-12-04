@@ -104,8 +104,9 @@ fun ImageViewerScreen(
                         IconButton(onClick = {
                             scope.launch {
                                 try {
-                                    Downloads.enqueue(context, listOf(Downloads.Job(current, "")))
-                                    Toast.makeText(context, "已加入下载，保存到 Download/${Downloads.ROOT}", Toast.LENGTH_SHORT).show()
+                                    val n = Downloads.enqueue(context, listOf(Downloads.Job(current, "")))
+                                    val msg = if (n > 0) "已加入下载队列，可在「下载管理」查看" else "该图片已在下载队列中"
+                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                 } catch (e: Exception) {
                                     Toast.makeText(context, "下载失败：${e.message ?: e}", Toast.LENGTH_LONG).show()
                                 }

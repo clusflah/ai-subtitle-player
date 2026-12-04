@@ -195,6 +195,8 @@ fun RemoteFolderScreen(
     openImages: (List<RemoteItem>, Int) -> Unit,
     /** 用漫画阅读打开（压缩包 / PDF、图片文件夹） */
     openManga: (MangaOpen) -> Unit,
+    /** 打开应用内下载管理页 */
+    openDownloads: () -> Unit = {},
     /** 上一级文件夹的路径（页面栈里的前一个同服务器目录）；用漫画模式看这个文件夹时，同级的文件夹当上一话、下一话 */
     parentPath: String? = null,
     /** 海报墙缺海报时到网上找要用（TMDB Key、是否用豆瓣） */
@@ -255,7 +257,8 @@ fun RemoteFolderScreen(
         scope.launch {
             try {
                 val n = Downloads.enqueue(context, jobs)
-                Toast.makeText(context, "已加入下载 $n 个文件，保存到 Download/${Downloads.ROOT}，进度见通知栏", Toast.LENGTH_LONG).show()
+                val msg = if (n > 0) "已加入下载 $n 个文件，可在「下载管理」查看或暂停" else "该文件已在下载队列中"
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
             } catch (e: Exception) {
                 if (com.aisub.player.remote.ServerAuth.isServerAuthError(e.message)) reauth = true
                 Toast.makeText(context, "下载失败：${e.message ?: e}", Toast.LENGTH_LONG).show()
@@ -367,9 +370,7 @@ fun RemoteFolderScreen(
                     },
                     MenuAction("新建文件夹") { creatingFolder = true },
                     MenuAction("下载整个文件夹") { downloadFolder(RemoteItem(title, path, isDir = true)) },
-                    MenuAction("查看下载") {
-                        context.startActivity(android.content.Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS))
-                    },
+                    MenuAction("下载管理") { openDownloads() },
                 ),
             )
         },

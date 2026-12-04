@@ -450,6 +450,95 @@ object MusicSourceStore {
         }
         return dirs to tracks
     }
+
+    /**
+     * 解析 `cloud://<serverId>/<fileRef>` 中包含的服务器 ID 与原始 fileRef。
+     */
+    internal fun parseCloudTrackUri(uri: String): Pair<String, String>? {
+        if (!uri.startsWith("cloud://")) return null
+        val rest = uri.removePrefix("cloud://")
+        val slash = rest.indexOf('/')
+        if (slash <= 0) return null
+        val serverId = rest.substring(0, slash).trim()
+        val rawPath = rest.substring(slash + 1).substringBefore('?').substringBefore('#')
+        val fileRef = runCatching { java.net.URLDecoder.decode(rawPath, "UTF-8") }
+            .getOrDefault(rawPath)
+            .trim()
+        if (serverId.isEmpty() || fileRef.isEmpty()) return null
+        return serverId to fileRef
+    }
+
+    /**
+     * 将红心「我喜欢的音乐」操作同步到自建音乐服务器（Subsonic / Navidrome、Emby / Jellyfin、Plex）。
+     * 非自建结构化音乐库（本机音乐、WebDAV、网盘等）返回 `attempted = false`。
+     */
+    suspend fun syncServerTrackFavorite(
+        uri: String,
+        favorite: Boolean,
+    ): WebStreamingMusic.FavoriteSyncResult {
+        val progress = com.aisub.player.remote.cloud.ServerProgress.find(uri)
+        val cloudParts = parseCloudTrackUri(uri)
+        val serverId = progress?.serverId?.takeIf { it.isNotBlank() }
+            ?: cloudParts?.first
+            ?: return WebStreamingMusic.FavoriteSyncResult(attempted = false)
+        val server = com.aisub.player.remote.cloud.CloudRegistry.serverLookup(serverId)
+            ?: return WebStreamingMusic.FavoriteSyncResult(attempted = false)
+        if (!isStructuredMusicServer(server.type)) {
+            return WebStreamingMusic.FavoriteSyncResult(attempted = false)
+        }
+        val label = server.name.ifBlank { server.type.label }
+        val client = com.aisub.player.remote.cloud.CloudRegistry.client(server)
+            ?: return WebStreamingMusic.FavoriteSyncResult(
+                attempted = true,
+                synced = false,
+                sourceLabel = label,
+                message = "服务器连接未就绪",
+            )
+
+        val resolvedKey = when (client) {
+            is SubsonicClient -> progress?.ratingKey?.takeIf { it.isNotBlank() }
+                ?: cloudParts?.second.orEmpty()
+            is EmbyClient -> progress?.ratingKey?.takeIf { it.isNotBlank() }
+                ?: cloudParts?.second?.substringBefore('|').orEmpty()
+            is PlexClient -> progress?.ratingKey?.takeIf { it.isNotBlank() }.orEmpty()
+            else -> ""
+        }.trim()
+
+        if (resolvedKey.isEmpty()) {
+            return WebStreamingMusic.FavoriteSyncResult(
+                attempted = true,
+                synced = false,
+                sourceLabel = label,
+                message = "缺少曲目服务端标识，请从曲库重新打开该歌曲",
+            )
+        }
+
+        val outcome = runCatching {
+            when (client) {
+                is SubsonicClient -> client.setFavorite(resolvedKey, favorite)
+                is EmbyClient -> client.setFavorite(resolvedKey, favorite)
+                is PlexClient -> client.setFavorite(resolvedKey, favorite)
+                else -> throw IllegalStateException("该服务器类型暂不支持同步喜爱")
+            }
+        }
+        return outcome.fold(
+            onSuccess = {
+                WebStreamingMusic.FavoriteSyncResult(
+                    attempted = true,
+                    synced = true,
+                    sourceLabel = label,
+                )
+            },
+            onFailure = { err ->
+                WebStreamingMusic.FavoriteSyncResult(
+                    attempted = true,
+                    synced = false,
+                    sourceLabel = label,
+                    message = err.message?.takeIf { it.isNotBlank() } ?: "请检查服务器连接",
+                )
+            },
+        )
+    }
 }
 
 fun ServerItem.toMusicMediaEntry(serverId: String? = null, fallbackSubtitle: String = ""): MediaEntry? {

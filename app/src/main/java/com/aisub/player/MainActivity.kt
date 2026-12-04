@@ -195,6 +195,14 @@ class MainActivity : ComponentActivity() {
                         Screen.Player -> PlayerScreen(main, onBack = back, onOpenSettings = { nav.push(Screen.Settings) }, lib = lib)
                         Screen.Settings -> SettingsScreen(main, onBack = { nav.pop() })
                         Screen.HiddenFolders -> com.aisub.player.ui.HiddenFoldersScreen(lib, back)
+                        Screen.Downloads -> com.aisub.player.ui.DownloadsScreen(
+                            main = main,
+                            onBack = back,
+                            play = play,
+                            openImages = { images, i -> nav.push(Screen.ImageViewer(null, images, i)) },
+                            openManga = { nav.push(Screen.MangaRead(it)) },
+                            openLinkProgress = { if (nav.current != Screen.Link) nav.push(Screen.Link) },
+                        )
                         Screen.Link -> LinkScreen(
                             main, onBack = { nav.pop() },
                             onDone = {
@@ -242,6 +250,7 @@ class MainActivity : ComponentActivity() {
                             },
                             openImages = { images, i -> nav.push(Screen.ImageViewer(screen.serverId, images, i)) },
                             openManga = { nav.push(Screen.MangaRead(it)) },
+                            openDownloads = { nav.push(Screen.Downloads) },
                             parentPath = nav.stack.filterIsInstance<Screen.Remote>().dropLast(1).lastOrNull()?.takeIf { it.serverId == screen.serverId }?.path,
                             settings = ui.settings,
                         )
@@ -511,6 +520,10 @@ class MainActivity : ComponentActivity() {
             if (main.state.value.current != null && nav.current != Screen.Player) nav.push(Screen.Player)
             return
         }
+        if (intent?.action == ACTION_OPEN_DOWNLOADS) {
+            if (nav.current != Screen.Downloads) nav.push(Screen.Downloads)
+            return
+        }
         if (intent?.action != Intent.ACTION_VIEW) return
         val uri = intent.data ?: return
         if (uri.scheme == "voxtitle" && uri.host == "spotify-callback") {
@@ -579,5 +592,7 @@ class MainActivity : ComponentActivity() {
     companion object {
         /** 通知栏、锁屏播放控件点进来：打开播放页 */
         const val ACTION_OPEN_PLAYER = "com.aisub.player.OPEN_PLAYER"
+        /** 下载通知点进来：打开下载管理页 */
+        const val ACTION_OPEN_DOWNLOADS = "com.aisub.player.OPEN_DOWNLOADS"
     }
 }

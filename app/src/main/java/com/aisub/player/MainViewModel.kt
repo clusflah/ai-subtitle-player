@@ -3675,11 +3675,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     progress(p, p.detail.takeIf { p.stage == LinkStage.DOWNLOAD && it.isNotEmpty() && '%' !in it })
                 }
                 progress(LinkProgress(LinkStage.SAVE, 0f), result.title)
+                val savedSize = result.video.length().coerceAtLeast(0L)
+                val savedExt = result.video.extension.ifEmpty { "mp4" }
                 val uri = withContext(Dispatchers.IO) {
                     com.aisub.player.download.MovieSaver.save(app, result.video, result.title) { f ->
                         progress(LinkProgress(LinkStage.SAVE, f))
                     }
                 }
+                com.aisub.player.media.Downloads.recordExternalCompleted(
+                    context = app,
+                    name = "${result.title}.$savedExt",
+                    sourceUrl = url,
+                    savedUri = uri.toString(),
+                    localPath = if (uri.scheme == "file") uri.path else null,
+                    sizeBytes = savedSize,
+                    source = com.aisub.player.media.DownloadSource.LINK,
+                )
 
                 progress(LinkProgress(LinkStage.SUBTITLE, null))
                 val cues = withContext(Dispatchers.IO) {
@@ -4308,24 +4319,81 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---- 「我喜欢」：存成一个普通的播放列表，在首页的播放列表里也能看到 ----
 
+    private val favoriteSyncJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
+
+    private fun syncFavoriteToSourceAsync(
+        entry: MediaEntry,
+        liked: Boolean,
+        titleHint: String = "",
+        artistHint: String = "",
+        onSyncResult: ((Boolean, com.aisub.player.music.WebStreamingMusic.FavoriteSyncResult) -> Unit)? = null,
+    ) {
+        val uri = entry.uri
+        favoriteSyncJobs.remove(uri)?.cancel()
+        val job = viewModelScope.launch {
+            val result = com.aisub.player.music.WebStreamingMusic.syncAnyTrackFavorite(
+                context = getApplication(),
+                uriString = uri,
+                titleHint = titleHint.ifBlank { entry.displayTitle },
+                artistHint = artistHint,
+                liked = liked,
+            )
+            onSyncResult?.invoke(liked, result)
+        }
+        favoriteSyncJobs[uri] = job
+        job.invokeOnCompletion { favoriteSyncJobs.remove(uri, job) }
+    }
+
     fun isLiked(uri: String): Boolean = library.isLiked(uri)
 
-    /** 喜欢 / 取消喜欢正在播放的歌，返回现在是否喜欢 */
-    fun toggleLiked(): Boolean {
+    /** 喜欢 / 取消喜欢正在播放的歌，返回现在是否喜欢；同时后台同步到在线音源或自建音乐库 */
+    fun toggleLiked(
+        onSyncResult: ((Boolean, com.aisub.player.music.WebStreamingMusic.FavoriteSyncResult) -> Unit)? = null,
+    ): Boolean {
         val e = _state.value.current ?: return false
-        return library.toggleLiked(e).also { NowPlayingWidget.refresh(getApplication()) }
+        val now = library.toggleLiked(e).also { NowPlayingWidget.refresh(getApplication()) }
+        val tags = music.state.value.tags
+        syncFavoriteToSourceAsync(
+            entry = e,
+            liked = now,
+            titleHint = tags?.title?.takeIf { it.isNotBlank() } ?: e.displayTitle,
+            artistHint = tags?.artist.orEmpty(),
+            onSyncResult = onSyncResult,
+        )
+        return now
     }
 
     fun playlists() = library.playlists()
 
     /** 把正在播放的加进播放列表；id 为 null 时新建一个叫 newName 的列表 */
-    fun addCurrentToPlaylist(id: String?, newName: String = "") {
+    fun addCurrentToPlaylist(
+        id: String?,
+        newName: String = "",
+        onSyncResult: ((Boolean, com.aisub.player.music.WebStreamingMusic.FavoriteSyncResult) -> Unit)? = null,
+    ) {
         val e = _state.value.current ?: return
         val target = id ?: library.createPlaylist(newName.ifBlank { "新建播放列表" }).id
-        library.savePlaylists(library.playlists().map { p ->
+        val all = library.playlists()
+        val targetPl = all.firstOrNull { it.id == target }
+        var added = false
+        library.savePlaylists(all.map { p ->
             if (p.id != target || p.items.any { it.uri == e.uri }) p
-            else p.copy(items = p.items + e, updatedAt = System.currentTimeMillis())
+            else {
+                added = true
+                p.copy(items = p.items + e, updatedAt = System.currentTimeMillis())
+            }
         })
+        if (added && targetPl?.name == LIKED_PLAYLIST) {
+            NowPlayingWidget.refresh(getApplication())
+            val tags = music.state.value.tags
+            syncFavoriteToSourceAsync(
+                entry = e,
+                liked = true,
+                titleHint = tags?.title?.takeIf { it.isNotBlank() } ?: e.displayTitle,
+                artistHint = tags?.artist.orEmpty(),
+                onSyncResult = onSyncResult,
+            )
+        }
     }
 
     /**
