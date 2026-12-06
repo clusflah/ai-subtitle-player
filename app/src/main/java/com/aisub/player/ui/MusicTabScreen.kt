@@ -1321,7 +1321,7 @@ private fun StructuredServerMusicContent(
             )
         }
         else -> {
-            val containers = remember(items) { items.filter { it.isFolder && it.playUrl == null } }
+            val containers = remember(items) { items.filter { it.isFolder && it.playUrl == null }.distinctBy { it.ratingKey } }
             val trackItems = remember(items) { items.filter { it.playUrl != null } }
             val trackEntries = remember(trackItems, server.id) {
                 trackItems.mapNotNull { item -> item.toMusicMediaEntry(server.id, server.name)?.let { item to it } }
@@ -1428,7 +1428,8 @@ private fun StorageFolderMusicContent(
     }
 
     val filteredDirs = remember(dirs, query) {
-        if (query.isEmpty()) dirs else dirs.filter { it.name.contains(query, ignoreCase = true) }
+        val base = if (query.isEmpty()) dirs else dirs.filter { it.name.contains(query, ignoreCase = true) }
+        base.distinctBy { it.path }
     }
     val filteredTracks = remember(tracks, query) {
         if (query.isEmpty()) tracks else tracks.filter { it.title.contains(query, ignoreCase = true) }
@@ -1719,7 +1720,7 @@ private fun WebStreamingMusicLibraryContent(
             )
         }
         else -> {
-            val containers = remember(items) { items.filter { it.isFolder && it.playUrl == null } }
+            val containers = remember(items) { items.filter { it.isFolder && it.playUrl == null }.distinctBy { it.ratingKey } }
             val trackItems = remember(items) { items.filter { it.playUrl != null } }
             val trackEntries = remember(trackItems) {
                 trackItems.mapNotNull { item -> item.toMusicMediaEntry()?.let { item to it } }

@@ -820,7 +820,7 @@ object DiscoverRepository {
                 )
             }
         }
-        return out
+        return out.distinctBy { it.id }
     }
 
     private fun fetchDoubanCollection(
@@ -937,7 +937,7 @@ object DiscoverRepository {
         if (jsonText.isBlank()) return emptyList()
         val root = JSONObject(jsonText)
         val arr = root.optJSONArray("subject_collection_items") ?: return emptyList()
-        return arr.objects().mapNotNull { obj -> parseDoubanSubject(obj, defaultKind) }
+        return arr.objects().mapNotNull { obj -> parseDoubanSubject(obj, defaultKind) }.distinctBy { it.id }
     }
 
     /** 解析豆瓣 Rexxar `/search` JSON（subjects.items[].target）。 */
@@ -953,7 +953,7 @@ object DiscoverRepository {
                 else -> "movie"
             }
             parseDoubanSubject(target, kind)
-        }
+        }.distinctBy { it.id }
     }
 
     private fun parseDoubanSubject(obj: JSONObject, defaultKind: String): DiscoverItem? {
@@ -1064,7 +1064,7 @@ object DiscoverRepository {
                 voteCount = voteCount,
                 tmdbId = tmdbId,
             )
-        }
+        }.distinctBy { it.id }
     }
 
     private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")

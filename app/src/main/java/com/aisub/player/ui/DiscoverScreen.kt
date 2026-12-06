@@ -35,6 +35,7 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -672,12 +673,13 @@ fun DiscoverTab(
                                 modifier = Modifier.padding(horizontal = 14.dp),
                             )
                         }
-                        items(searchResults.chunked(if (wide || tv) 5 else 3), key = { row -> row.first().id }) { row ->
+                        val cols = if (wide || tv) 5 else 3
+                        val uniqueSearch = searchResults.distinctBy { it.id }
+                        itemsIndexed(uniqueSearch.chunked(cols), key = { rowIdx, row -> "$rowIdx:${row.first().id}" }) { _, row ->
                             Row(
                                 Modifier.fillMaxWidth().padding(horizontal = 14.dp),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                val cols = if (wide || tv) 5 else 3
                                 for (i in 0 until cols) {
                                     val item = row.getOrNull(i)
                                     if (item != null) {
@@ -1033,12 +1035,13 @@ private fun DiscoverChartRowSection(
                     .padding(horizontal = 6.dp, vertical = 2.dp),
             )
         }
+        val uniqueItems = remember(section.items) { section.items.distinctBy { it.id } }
         LazyRow(
             state = rowState,
             contentPadding = PaddingValues(horizontal = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(9.dp),
         ) {
-            items(section.items, key = { "${section.chart.id}:${it.id}" }) { item ->
+            items(uniqueItems, key = { "${section.chart.id}:${it.id}" }) { item ->
                 DiscoverPosterCard(
                     item = item,
                     width = cardWidth,
@@ -1074,7 +1077,7 @@ fun DiscoverPosterCard(
             NetImage(
                 url = item.posterUrl,
                 modifier = Modifier.fillMaxSize(),
-                maxSize = 500,
+                maxSize = if (LocalTv.current) 380 else 500,
                 contentScale = ContentScale.Crop,
                 fallback = AppIcons.Movie,
             )
@@ -1215,7 +1218,7 @@ fun DiscoverChartScreen(
         DiscoverRepository.peekChartFirstPage(chart, settings, context)
     }
     var page by remember(selectedChartId) { mutableIntStateOf(1) }
-    var items by remember(selectedChartId) { mutableStateOf(cachedFirstPage?.items.orEmpty()) }
+    var items by remember(selectedChartId) { mutableStateOf(cachedFirstPage?.items.orEmpty().distinctBy { it.id }) }
     var note by remember(selectedChartId) { mutableStateOf(cachedFirstPage?.note) }
     var loading by remember(selectedChartId) { mutableStateOf(cachedFirstPage == null) }
     var loadingMore by remember(selectedChartId) { mutableStateOf(false) }
@@ -1238,7 +1241,7 @@ fun DiscoverChartScreen(
             note = res.note
             if (page == 1) {
                 if (res.items.isNotEmpty() || items.isEmpty()) {
-                    items = res.items
+                    items = res.items.distinctBy { it.id }
                 }
             } else {
                 val merged = (items + res.items).distinctBy { it.id }
@@ -1295,6 +1298,7 @@ fun DiscoverChartScreen(
                 }
                 items.isEmpty() -> EmptyState("该榜单暂无条目", icon = AppIcons.Explore)
                 else -> {
+                    val uniqueChartItems = remember(items) { items.distinctBy { it.id } }
                     LazyVerticalGrid(
                         columns = GridCells.Adaptive(if (LocalTv.current) 152.dp else 108.dp),
                         contentPadding = PaddingValues(12.dp),
@@ -1302,7 +1306,7 @@ fun DiscoverChartScreen(
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                         modifier = Modifier.fillMaxSize(),
                     ) {
-                        items(items, key = { it.id }) { item ->
+                        items(uniqueChartItems, key = { it.id }) { item ->
                             DiscoverPosterCard(
                                 item = item,
                                 width = null,
@@ -3399,10 +3403,11 @@ fun DiscoverAiRecommendScreen(
                     }
                 }
 
-                items(
-                    results.chunked(columns),
-                    key = { row -> row.joinToString("|") { it.item.id + it.reason.hashCode() } },
-                ) { row ->
+                val uniqueAiResults = results.distinctBy { it.item.id }
+                itemsIndexed(
+                    uniqueAiResults.chunked(columns),
+                    key = { rowIdx, row -> "$rowIdx:${row.first().item.id}" },
+                ) { _, row ->
                     Row(
                         Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),

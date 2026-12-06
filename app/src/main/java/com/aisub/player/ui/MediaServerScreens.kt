@@ -187,8 +187,9 @@ private fun HubRow(hub: ServerHub, openItem: (ServerItem) -> Unit) {
     // 继续观看用横版卡片显示画面和进度，其他行用竖版海报
     val wide = hub.id == "home.continue" || hub.id == "home.ondeck" || hub.items.all { it.type == "episode" }
     Text(hub.title, fontSize = 18.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 16.dp, top = 16.dp, bottom = 8.dp))
+    val uniqueItems = remember(hub.items) { hub.items.distinctBy { it.ratingKey } }
     LazyRow(contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        items(hub.items, key = { it.ratingKey }) { item ->
+        items(uniqueItems, key = { it.ratingKey }) { item ->
             if (wide) WideCard(item, Modifier.width(220.dp)) { openItem(item) }
             else PosterCard(item, Modifier.width(112.dp)) { openItem(item) }
         }
@@ -314,8 +315,9 @@ fun ServerLibraryScreen(
                 if (list.isEmpty()) {
                     Text("没有内容", color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(24.dp))
                 } else {
+                    val uniqueList = remember(list) { list.distinctBy { it.ratingKey } }
                     LazyVerticalGrid(GridCells.Adaptive(if (LocalTv.current) 140.dp else 108.dp), contentPadding = PaddingValues(10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        items(list, key = { it.ratingKey }) { item -> PosterCard(item, Modifier) { openItem(item) } }
+                        items(uniqueList, key = { it.ratingKey }) { item -> PosterCard(item, Modifier) { openItem(item) } }
                     }
                 }
             }
@@ -547,8 +549,16 @@ private fun Summary(text: String) {
 /** 一集：截图（带进度）、集号和标题、时长、简介 */
 @Composable
 private fun EpisodeRow(e: ServerItem, onClick: () -> Unit, onToggleWatched: () -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 8.dp)) {
-        val isTrack = e.type == "track"
+    val isTrack = e.type == "track"
+    var menuOpen by remember { mutableStateOf(false) }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .tvFocusRing(RoundedCornerShape(6.dp))
+            .tvSecondaryClick(allowDpadRight = true, onSecondaryClick = if (!isTrack) ({ menuOpen = true }) else null)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+    ) {
         Box(Modifier.width(if (isTrack) 44.dp else 150.dp).aspectRatio(if (isTrack) 1f else 16f / 9f).clip(RoundedCornerShape(4.dp))) {
             NetImage(e.thumb, Modifier.fillMaxSize(), maxSize = 400, fallback = if (isTrack) AppIcons.MusicNote else AppIcons.Movie)
             if (!isTrack) {
@@ -572,14 +582,22 @@ private fun EpisodeRow(e: ServerItem, onClick: () -> Unit, onToggleWatched: () -
             )
             if (e.summary.isNotBlank() && !isTrack) Text(e.summary, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
-        if (!isTrack) OverflowMenu(listOf(MenuAction(if (e.watched) "标为未看" else "标为已看", onClick = onToggleWatched)), compact = true)
+        if (!isTrack) {
+            OverflowMenu(
+                listOf(MenuAction(if (e.watched) "标为未看" else "标为已看", onClick = onToggleWatched)),
+                compact = true,
+                focusableOnTv = false,
+                externalOpen = menuOpen,
+                onExternalDismiss = { menuOpen = false },
+            )
+        }
     }
 }
 
 /** 歌手页里的专辑等可以再点进去的子条目 */
 @Composable
 private fun ChildRow(e: ServerItem, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().tvFocusRing(RoundedCornerShape(6.dp)).clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         NetImage(e.thumb, Modifier.size(56.dp).clip(RoundedCornerShape(4.dp)), maxSize = 200, fallback = AppIcons.MusicNote)
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {

@@ -1847,7 +1847,7 @@ object MusicRecommendationEngine {
                     
                 )
             }
-        }.awaitAll()
+        }.awaitAll().distinctBy { it.item.id }
     }
 
     internal data class RawAiSong(

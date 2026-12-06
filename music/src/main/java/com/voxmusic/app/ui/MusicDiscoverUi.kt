@@ -57,6 +57,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -460,7 +461,7 @@ fun MusicDiscoverTab(
                                 }
                             }
                             val cols = if (wide || tv) 5 else 3
-                            itemsIndexed(searchResults.chunked(cols), key = { _, row -> row.first().id }) { rowIdx, row ->
+                            itemsIndexed(searchResults.chunked(cols), key = { rowIdx, row -> "$rowIdx:${row.first().id}" }) { rowIdx, row ->
                                 Row(
                                     Modifier.fillMaxWidth().padding(horizontal = 14.dp),
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -742,11 +743,14 @@ fun MusicSquareCard(
     onDetail: (() -> Unit)? = null,
     onQuickPlayAll: (() -> Unit)? = null,
 ) {
+    val tv = LocalTv.current
     val tokens = playerSurfaceTokens(isAppDarkTheme())
     Column(
         modifier
             .let { if (width != null) it.width(width) else it }
+            .tvFocusRing(RoundedCornerShape(12.dp), scale = true)
             .clip(RoundedCornerShape(12.dp))
+            .tvSecondaryClick(allowDpadRight = false, onSecondaryClick = onDetail)
             .combinedClickable(
                 onClick = onClick,
                 onLongClick = onDetail,
@@ -763,7 +767,7 @@ fun MusicSquareCard(
             NetImage(
                 url = item.posterUrl,
                 modifier = Modifier.fillMaxSize(),
-                maxSize = 500,
+                maxSize = if (tv) 380 else 500,
                 contentScale = ContentScale.Crop,
                 fallback = AppIcons.MusicNote,
             )
@@ -796,6 +800,7 @@ fun MusicSquareCard(
                         .size(22.dp)
                         .clip(CircleShape)
                         .background(Color(0x52080A0F))
+                        .let { if (tv) it.focusProperties { canFocus = false } else it }
                         .clickable(onClick = onDetail),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -817,6 +822,7 @@ fun MusicSquareCard(
                             brush = Brush.verticalGradient(listOf(Color(0x66FFFFFF), Color(0x14FFFFFF))),
                             shape = CircleShape,
                         )
+                        .let { if (tv) it.focusProperties { canFocus = false } else it }
                         .clickable(onClick = onQuickPlayAll),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -1249,7 +1255,7 @@ private fun MusicRecommendationsSection(
                         contentPadding = PaddingValues(horizontal = 14.dp),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        itemsIndexed(similarSongs, key = { _, s -> s.id }) { idx, sim ->
+                        itemsIndexed(similarSongs, key = { idx, s -> "$idx:${s.id}" }) { idx, sim ->
                             MusicSquareCard(
                                 item = sim,
                                 width = cardWidth,
@@ -1320,7 +1326,7 @@ private fun MusicRecommendationsSection(
                     else -> {
                         val aiQueue = remember(aiItems) { aiItems.map { it.item } }
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            itemsIndexed(aiItems, key = { _, r -> r.item.id + r.reason.hashCode() }) { idx, rec ->
+                            itemsIndexed(aiItems, key = { idx, r -> "$idx:${r.item.id}" }) { idx, rec ->
                                 MusicAiSongCard(
                                     rec = rec,
                                     width = if (wide) 262.dp else 232.dp,

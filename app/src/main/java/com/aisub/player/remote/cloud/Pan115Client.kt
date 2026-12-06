@@ -51,21 +51,31 @@ class Pan115Client(server: Server) : CloudClient(server) {
     override suspend fun list(path: String): List<RemoteItem> = withContext(Dispatchers.IO) {
         val cid = path.trim().let { if (it.isEmpty() || it == "/") "0" else it }
         val items = ArrayList<RemoteItem>()
+        val seenKeys = HashSet<String>()
         var offset = 0
         var mode = 0
         while (true) {
             var json = fetchFilesPage(cid, offset, mode)
+            var switchedMode = false
             while (!json.optBoolean("state", true) && mode < 2) {
                 val errNo = json.optInt("errNo", json.optInt("errno"))
                 val msg = json.optString("error").ifEmpty { json.optString("msg") }
                 if (errNo == 99 || msg.contains("登录")) break
                 mode++
-                json = fetchFilesPage(cid, offset, mode)
+                switchedMode = true
+                // 切换分页接口或排序模式时必须从 offset=0 重新拉取，避免不同排序跨页返回重复 fid/cid 引发列表重复 key 闪退
+                json = fetchFilesPage(cid, 0, mode)
+            }
+            if (switchedMode && offset > 0) {
+                items.clear()
+                seenKeys.clear()
+                offset = 0
             }
             check(json)
             val data = json.optJSONArray("data") ?: break
             val len = data.length()
             if (len == 0) break
+            var addedInPage = 0
             for (i in 0 until len) {
                 val f = data.getJSONObject(i)
                 val name = f.optString("n")
@@ -73,12 +83,19 @@ class Pan115Client(server: Server) : CloudClient(server) {
                 if (fid.isEmpty()) {
                     // 没有 fid 的是目录，目录 ID 在 cid
                     val subCid = f.optString("cid")
-                    if (subCid.isNotEmpty()) items.add(RemoteItem(name, subCid, isDir = true))
+                    if (subCid.isNotEmpty() && seenKeys.add("d:$subCid")) {
+                        items.add(RemoteItem(name, subCid, isDir = true))
+                        addedInPage++
+                    }
                 } else {
                     val pickCode = f.optString("pc")
-                    items.add(RemoteItem(name, fid, isDir = false, size = f.optLong("s"), playUrl = playUri(pickCode, name)))
+                    if (seenKeys.add("f:$fid")) {
+                        items.add(RemoteItem(name, fid, isDir = false, size = f.optLong("s"), playUrl = playUri(pickCode, name)))
+                        addedInPage++
+                    }
                 }
             }
+            if (addedInPage == 0) break
             offset += len
             val totalCount = json.optInt("count", 0)
             if (totalCount in 1..offset) break

@@ -1852,7 +1852,7 @@ object MusicRecommendationEngine {
                     inLibraryName = if (localHit != null) "本机音乐" else null,
                 )
             }
-        }.awaitAll()
+        }.awaitAll().distinctBy { it.item.id }
     }
 
     internal data class RawAiSong(

@@ -369,6 +369,7 @@ private fun LibrarySummaryCard(
         ?: library.coverUrl
     val count = if (scrapedItems.isNotEmpty()) scrapedItems.size else library.itemCount
     val running = progress?.running == true
+    var menuOpen by remember { mutableStateOf(false) }
 
     Column(
         Modifier
@@ -377,7 +378,8 @@ private fun LibrarySummaryCard(
             .clip(RoundedCornerShape(14.dp))
             .background(MaterialTheme.colorScheme.surfaceContainerLow)
             .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
-            .combinedClickable(onClick = onClick),
+            .tvSecondaryClick(allowDpadRight = false) { menuOpen = true }
+            .combinedClickable(onClick = onClick, onLongClick = { menuOpen = true }),
     ) {
         Box(
             Modifier
@@ -458,6 +460,9 @@ private fun LibrarySummaryCard(
                         add(MenuAction("删除媒体库", onClick = onDelete))
                     },
                     compact = true,
+                    focusableOnTv = false,
+                    externalOpen = menuOpen,
+                    onExternalDismiss = { menuOpen = false },
                 )
             }
 

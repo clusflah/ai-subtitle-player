@@ -6,6 +6,10 @@ import com.aisub.player.remote.AuthRegistry
 import com.aisub.player.remote.Endpoints
 import com.aisub.player.remote.cloud.CloudRegistry
 import com.aisub.player.remote.cloud.cloudHttp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import okhttp3.Request
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -55,6 +59,43 @@ object RemoteFiles {
             if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
             val body = resp.body ?: throw IOException("没有内容")
             body.byteStream().use { readLimited(it, maxBytes, truncate) }
+        }
+    }
+
+    /** 支持协程取消的读取：列表快速滚动滑出屏幕时立即中断底层 OkHttp 连接与流读取，释放并发槽位与内存。 */
+    suspend fun readCancellable(context: Context, url: String, maxBytes: Int, truncate: Boolean = false): ByteArray {
+        currentCoroutineContext().ensureActive()
+        if (url.startsWith("content://") || url.startsWith("file://")) {
+            val input = context.contentResolver.openInputStream(Uri.parse(url)) ?: throw IOException("无法打开文件")
+            return input.use { readLimited(it, maxBytes, truncate) }
+        }
+        val (realUrl, headers) = if (CloudRegistry.isCloud(url)) {
+            CloudRegistry.resolve(url).let { it.url to it.headers }
+        } else {
+            Endpoints.rewrite(url).let { it to AuthRegistry.headersFor(it) }
+        }
+        currentCoroutineContext().ensureActive()
+        val req = buildRequest(realUrl, headers, truncateMaxBytes = if (truncate) maxBytes else null)
+        val httpCall = cloudHttp.newCall(req)
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) httpCall.cancel()
+        }
+        try {
+            return httpCall.execute().use { resp ->
+                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+                val body = resp.body ?: throw IOException("没有内容")
+                val declaredLen = body.contentLength()
+                if (!truncate && declaredLen > maxBytes) {
+                    throw IOException("文件太大（超过 ${formatSize(maxBytes.toLong())}）")
+                }
+                body.byteStream().use { readLimited(it, maxBytes, truncate) }
+            }
+        } catch (e: IOException) {
+            currentCoroutineContext().ensureActive()
+            if (httpCall.isCanceled()) throw CancellationException("图片请求已取消", e)
+            throw e
+        } finally {
+            cancelHandle?.dispose()
         }
     }
 

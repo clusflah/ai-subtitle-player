@@ -4,8 +4,6 @@ import android.app.UiModeManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.res.Configuration
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.ripple.RippleAlpha
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -14,17 +12,18 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RippleConfiguration
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.composed
-import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.focus.FocusEventModifierNode
+import androidx.compose.ui.focus.FocusState
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.drawOutline
+import androidx.compose.ui.graphics.drawscope.ContentDrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.inset
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.isSpecified
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -32,6 +31,10 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.node.DrawModifierNode
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.invalidateDraw
+import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -88,21 +91,107 @@ internal fun TvRipple(content: @Composable () -> Unit) {
  * 电视上获得焦点时画一圈橙色描边（可选放大一点、可选填充明显底色），放在 clickable / Surface 的 modifier 前面。
  * 手机上什么都不做。
  */
+@Composable
 fun Modifier.tvFocusRing(
     shape: Shape = RoundedCornerShape(12.dp),
     color: Color = Color.Unspecified,
     scale: Boolean = false,
     fillBackground: Boolean = false,
-): Modifier = composed {
-    if (!LocalTv.current) return@composed Modifier
-    var focused by remember { mutableStateOf(false) }
-    val c = if (color.isSpecified) color else MaterialTheme.colorScheme.primary
-    val fillC = MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
-    Modifier
-        .onFocusChanged { focused = it.isFocused }
-        .then(if (scale && focused) Modifier.graphicsLayer { scaleX = 1.05f; scaleY = 1.05f } else Modifier)
-        .then(if (fillBackground && focused) Modifier.background(fillC, shape) else Modifier)
-        .then(if (focused) Modifier.border(3.dp, c, shape) else Modifier)
+): Modifier {
+    if (!LocalTv.current) return this
+    val primary = MaterialTheme.colorScheme.primary
+    val strokeColor = if (color.isSpecified) color else primary
+    val fillColor = if (fillBackground) primary.copy(alpha = 0.65f) else Color.Unspecified
+    return this.then(
+        TvFocusRingElement(
+            shape = shape,
+            strokeColor = strokeColor,
+            fillColor = fillColor,
+            scale = scale,
+        ),
+    )
+}
+
+private data class TvFocusRingElement(
+    val shape: Shape,
+    val strokeColor: Color,
+    val fillColor: Color,
+    val scale: Boolean,
+) : ModifierNodeElement<TvFocusRingNode>() {
+    override fun create(): TvFocusRingNode = TvFocusRingNode(shape, strokeColor, fillColor, scale)
+
+    override fun update(node: TvFocusRingNode) {
+        node.shape = shape
+        node.strokeColor = strokeColor
+        node.fillColor = fillColor
+        node.scale = scale
+        if (node.isAttached) node.invalidateDraw()
+    }
+
+    override fun InspectorInfo.inspectableProperties() {
+        name = "tvFocusRing"
+        properties["shape"] = shape
+        properties["strokeColor"] = strokeColor
+        properties["fillColor"] = fillColor
+        properties["scale"] = scale
+    }
+}
+
+private class TvFocusRingNode(
+    var shape: Shape,
+    var strokeColor: Color,
+    var fillColor: Color,
+    var scale: Boolean,
+) : Modifier.Node(), FocusEventModifierNode, DrawModifierNode {
+    private var focused: Boolean = false
+
+    override fun onFocusEvent(focusState: FocusState) {
+        val next = focusState.isFocused
+        if (focused != next) {
+            focused = next
+            if (isAttached) invalidateDraw()
+        }
+    }
+
+    override fun onReset() {
+        focused = false
+    }
+
+    override fun onDetach() {
+        focused = false
+    }
+
+    override fun ContentDrawScope.draw() {
+        if (!focused || size.width <= 0f || size.height <= 0f) {
+            drawContent()
+            return
+        }
+        val render: ContentDrawScope.() -> Unit = {
+            if (fillColor.isSpecified) {
+                val fillOutline = shape.createOutline(size, layoutDirection, this)
+                drawOutline(outline = fillOutline, color = fillColor)
+            }
+            drawContent()
+            val strokePx = 3.dp.toPx()
+            val half = strokePx / 2f
+            if (size.width > strokePx && size.height > strokePx) {
+                inset(half, half, half, half) {
+                    val strokeOutline = shape.createOutline(this.size, layoutDirection, this)
+                    drawOutline(outline = strokeOutline, color = strokeColor, style = Stroke(width = strokePx))
+                }
+            } else {
+                val strokeOutline = shape.createOutline(size, layoutDirection, this)
+                drawOutline(outline = strokeOutline, color = strokeColor, style = Stroke(width = strokePx))
+            }
+        }
+        if (scale) {
+            scale(scaleX = 1.035f, scaleY = 1.035f, pivot = center) {
+                this@draw.render()
+            }
+        } else {
+            render()
+        }
+    }
 }
 
 /**
@@ -114,9 +203,9 @@ fun Modifier.tvFocusRing(
 fun Modifier.tvSecondaryClick(
     allowDpadRight: Boolean = false,
     onSecondaryClick: (() -> Unit)?,
-): Modifier = composed {
-    if (onSecondaryClick == null) return@composed Modifier
-    Modifier
+): Modifier {
+    if (onSecondaryClick == null) return this
+    return this
         .pointerInput(onSecondaryClick) {
             awaitPointerEventScope {
                 while (true) {

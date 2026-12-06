@@ -313,10 +313,11 @@ fun MediaRecommendationsSection(
                         }
                     }
                     else -> {
+                        val uniqueAiItems = remember(aiItems) { aiItems.distinctBy { it.item.id } }
                         LazyRow(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            items(aiItems, key = { it.item.id + it.reason.hashCode() }) { rec ->
+                            items(uniqueAiItems, key = { it.item.id }) { rec ->
                                 AiRecommendCard(
                                     rec = rec,
                                     width = if (wide || tv) 256.dp else 228.dp,
@@ -364,11 +365,12 @@ fun MediaRecommendationsSection(
                         )
                     }
                     else -> {
+                        val uniqueSimilar = remember(similarItems) { similarItems.distinctBy { it.id } }
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = 14.dp),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            items(similarItems, key = { it.id }) { sim ->
+                            items(uniqueSimilar, key = { it.id }) { sim ->
                                 DiscoverPosterCard(
                                     item = sim,
                                     width = cardWidth,

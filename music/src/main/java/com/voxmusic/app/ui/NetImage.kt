@@ -1,5 +1,7 @@
 package com.voxmusic.app.ui
 
+import android.app.ActivityManager
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -32,12 +34,19 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.voxmusic.app.net.musicHttp
 import okhttp3.Request
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 
@@ -46,12 +55,48 @@ import java.security.MessageDigest
  * 按显示尺寸降采样后放进内存缓存；同时最多 4 个下载，避免网盘接口被刷。
  */
 object ImageLoader {
-    private val cache = object : LruCache<String, ImageBitmap>(48 * 1024 * 1024) {
-        override fun sizeOf(key: String, value: ImageBitmap) = value.width * value.height * 4
+    private val cache = object : LruCache<String, ImageBitmap>(defaultCacheBytes()) {
+        override fun sizeOf(key: String, value: ImageBitmap) =
+            value.asAndroidBitmap().allocationByteCount.coerceAtLeast(1)
     }
     /** 加载失败的地址 → 失败时间。一段时间内不重复请求，过后（比如网络恢复了）再试 */
     private val failed = HashMap<String, Long>()
     private val gate = Semaphore(4)
+
+    private fun defaultCacheBytes(): Int {
+        val maxHeap = Runtime.getRuntime().maxMemory().coerceAtLeast(32L * 1024 * 1024)
+        return (maxHeap / 7L).coerceIn(8L * 1024 * 1024, 48L * 1024 * 1024).toInt()
+    }
+
+    fun configureForDevice(context: Context) {
+        val am = context.getSystemService(ActivityManager::class.java)
+        val tv = isTvDevice(context)
+        val lowRam = am?.isLowRamDevice == true
+        val heapMb = am?.largeMemoryClass?.takeIf { it > 0 } ?: am?.memoryClass ?: 128
+        val capMb = when {
+            lowRam -> 12L
+            tv -> 24L
+            else -> 48L
+        }
+        val divisor = if (tv || lowRam) 8L else 6L
+        val targetBytes = ((heapMb.toLong() * 1024L * 1024L) / divisor)
+            .coerceIn(8L * 1024 * 1024, capMb * 1024L * 1024L)
+            .toInt()
+        cache.resize(targetBytes)
+    }
+
+    @Suppress("DEPRECATION")
+    fun trimMemory(level: Int) {
+        when {
+            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+                level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> cache.evictAll()
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> cache.trimToSize(cache.maxSize() / 2)
+        }
+    }
+
+    fun clearMemoryCache() {
+        cache.evictAll()
+    }
 
     fun cached(url: String, maxSize: Int): ImageBitmap? = cache.get("$maxSize|$url")
 
@@ -86,19 +131,33 @@ object ImageLoader {
         if (failedAt != null && System.currentTimeMillis() - failedAt < RETRY_MS) return null
         val cacheable = isPublicHttpImage(url)
         return gate.withPermit {
-            cache.get(key) ?: withContext(Dispatchers.IO) {
+            currentCoroutineContext().ensureActive()
+            val loaded = cache.get(key) ?: withContext(Dispatchers.IO) {
+                currentCoroutineContext().ensureActive()
                 val diskFile = if (cacheable) runCatching { diskFileFor(context, url) }.getOrNull() else null
                 if (diskFile != null && diskFile.isFile && diskFile.length() > 0L) {
-                    val cachedBmp = runCatching { decode(diskFile.readBytes(), maxSize) }.getOrNull()
+                    val cachedBmp = decodeFile(diskFile, maxSize)
                     if (cachedBmp != null) {
                         runCatching { diskFile.setLastModified(System.currentTimeMillis()) }
                         return@withContext cachedBmp.asImageBitmap()
                     }
                     runCatching { diskFile.delete() }
                 }
-                runCatching {
-                    val bytes = musicHttp.newCall(Request.Builder().url(url).build()).execute().use { r -> if (r.isSuccessful) r.body?.bytes() else null } ?: return@runCatching null
-                    val bmp = decode(bytes, maxSize) ?: return@runCatching null
+                val httpCall = musicHttp.newCall(Request.Builder().url(url).build())
+                val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                    if (cause != null) httpCall.cancel()
+                }
+                try {
+                    val bytes = httpCall.execute().use { r ->
+                        if (!r.isSuccessful) null
+                        else {
+                            val body = r.body ?: return@use null
+                            if (body.contentLength() > MAX_BYTES) return@use null
+                            body.byteStream().use { readLimited(it, MAX_BYTES) }
+                        }
+                    } ?: return@withContext null
+                    currentCoroutineContext().ensureActive()
+                    val bmp = decode(bytes, maxSize) ?: return@withContext null
                     if (diskFile != null && bytes.isNotEmpty()) {
                         runCatching {
                             val tmp = File(diskFile.parentFile, "${diskFile.name}.tmp")
@@ -110,13 +169,41 @@ object ImageLoader {
                             diskFile.parentFile?.let(::pruneDiskCacheIfNeeded)
                         }
                     }
-                    bmp
-                }.getOrNull()?.asImageBitmap()
-            }?.also { cache.put(key, it) } ?: run {
+                    bmp.asImageBitmap()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: OutOfMemoryError) {
+                    cache.evictAll()
+                    null
+                } catch (_: Throwable) {
+                    currentCoroutineContext().ensureActive()
+                    if (httpCall.isCanceled()) throw CancellationException("图片请求已取消")
+                    null
+                } finally {
+                    cancelHandle?.dispose()
+                }
+            }
+            if (loaded != null) {
+                cache.put(key, loaded)
+                loaded
+            } else {
+                currentCoroutineContext().ensureActive()
                 synchronized(failed) { failed[key] = System.currentTimeMillis() }
                 null
             }
         }
+    }
+
+    private fun readLimited(input: InputStream, maxBytes: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(1 shl 16)
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            if (out.size() + n > maxBytes) throw IOException("图片超过上限")
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
     }
 
     private fun isPublicHttpImage(url: String): Boolean =
@@ -140,15 +227,78 @@ object ImageLoader {
         }
     }
 
+    internal fun decodeFile(file: File, maxSize: Int): Bitmap? {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                decodeFileApi28(file, maxSize)?.let { return it }
+            }
+            decodeFileBitmapFactory(file, maxSize, extraSample = 1, rgb565 = false)
+        } catch (_: OutOfMemoryError) {
+            cache.evictAll()
+            runCatching { decodeFileBitmapFactory(file, maxSize, extraSample = 2, rgb565 = true) }.getOrNull()
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun decodeFileBitmapFactory(file: File, maxSize: Int, extraSample: Int, rgb565: Boolean): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.path, bounds)
+        if (bounds.outWidth <= 0) return null
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = (sampleSize(maxOf(bounds.outWidth, bounds.outHeight), maxSize) * extraSample).coerceAtLeast(1)
+            if (rgb565) inPreferredConfig = Bitmap.Config.RGB_565
+        }
+        val bitmap = BitmapFactory.decodeFile(file.path, opts) ?: return null
+        val orientation = runCatching {
+            ExifInterface(file.path).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+        val rotation = when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+            ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+            ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+            else -> 0f
+        }
+        if (rotation == 0f) return bitmap
+        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, Matrix().apply { postRotate(rotation) }, true)
+    }
+
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.P)
+    private fun decodeFileApi28(file: File, maxSize: Int): Bitmap? = try {
+        ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { decoder, info, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            val longest = maxOf(info.size.width, info.size.height)
+            if (longest > maxSize) decoder.setTargetSampleSize(sampleSize(longest, maxSize))
+        }
+    } catch (oom: OutOfMemoryError) {
+        throw oom
+    } catch (_: Throwable) {
+        null
+    }
+
     /** 降采样解码，最长边不超过 maxSize；Android 9+ 用 ImageDecoder，支持 HEIC 并自动按 EXIF 旋转。 */
     fun decode(bytes: ByteArray, maxSize: Int): Bitmap? {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            decodeApi28(bytes, maxSize)?.let { return it }
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                decodeApi28(bytes, maxSize)?.let { return it }
+            }
+            decodeByteArrayInternal(bytes, maxSize, extraSample = 1, rgb565 = false)
+        } catch (_: OutOfMemoryError) {
+            cache.evictAll()
+            runCatching { decodeByteArrayInternal(bytes, maxSize, extraSample = 2, rgb565 = true) }.getOrNull()
+        } catch (_: Throwable) {
+            null
         }
+    }
+
+    private fun decodeByteArrayInternal(bytes: ByteArray, maxSize: Int, extraSample: Int, rgb565: Boolean): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         if (bounds.outWidth <= 0) return null
-        val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize(maxOf(bounds.outWidth, bounds.outHeight), maxSize) }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = (sampleSize(maxOf(bounds.outWidth, bounds.outHeight), maxSize) * extraSample).coerceAtLeast(1)
+            if (rgb565) inPreferredConfig = Bitmap.Config.RGB_565
+        }
         val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
         val orientation = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             exifOrientationApi24(bytes)
@@ -166,13 +316,17 @@ object ImageLoader {
     }
 
     @androidx.annotation.RequiresApi(Build.VERSION_CODES.P)
-    private fun decodeApi28(bytes: ByteArray, maxSize: Int): Bitmap? = runCatching {
+    private fun decodeApi28(bytes: ByteArray, maxSize: Int): Bitmap? = try {
         ImageDecoder.decodeBitmap(ImageDecoder.createSource(ByteBuffer.wrap(bytes))) { decoder, info, _ ->
             decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
             val longest = maxOf(info.size.width, info.size.height)
             if (longest > maxSize) decoder.setTargetSampleSize(sampleSize(longest, maxSize))
         }
-    }.getOrNull()
+    } catch (oom: OutOfMemoryError) {
+        throw oom
+    } catch (_: Throwable) {
+        null
+    }
 
     @androidx.annotation.RequiresApi(Build.VERSION_CODES.N)
     private fun exifOrientationApi24(bytes: ByteArray): Int = runCatching {
@@ -247,7 +401,7 @@ object ImageLoader {
         return s
     }
 
-    private const val MAX_BYTES = 40 * 1024 * 1024
+    private const val MAX_BYTES = 15 * 1024 * 1024
     private const val RETRY_MS = 2 * 60_000L
 }
 

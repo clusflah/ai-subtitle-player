@@ -72,6 +72,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -159,11 +160,14 @@ fun HomeScreen(
         if (tab != Tab.MUSIC) musicBarsVisible = true
     }
 
-    // 向下滚动时隐藏底部导航，向上滚动时恢复
-    val scrollWatcher = remember {
+    val wide = LocalWideLayout.current
+    // 向下滚动时隐藏底部导航，向上滚动时恢复；大屏/电视端使用侧边栏，不随滚动切换避免无效重组
+    val scrollWatcher = remember(wide) {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (available.y < -8) barVisible = false else if (available.y > 8) barVisible = true
+                if (!wide) {
+                    if (available.y < -8) barVisible = false else if (available.y > 8) barVisible = true
+                }
                 return Offset.Zero
             }
         }
@@ -197,7 +201,6 @@ fun HomeScreen(
     val selectedEntries = selectable.filter { it.uri in selected }
     BackHandler(enabled = selected.isNotEmpty()) { selected = emptySet() }
     val openSettings = { nav.push(Screen.Settings) }
-    val wide = LocalWideLayout.current
     val glass = LocalLiquidGlassEnabled.current
     val selectTab: (Tab) -> Unit = { t ->
         lib.homeTab = t.ordinal
@@ -1006,6 +1009,7 @@ private fun BrowseTab(
                 else -> DateUtils.getRelativeTimeSpanString(kotlin.math.abs(visit), System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS).toString() +
                     if (visit > 0) "打开" else "连接失败"
             }
+            var menuOpen by remember(s.id) { mutableStateOf(false) }
             ListRow(
                 title = s.name,
                 subtitle = s.type.label + " · " + seen,
@@ -1013,9 +1017,15 @@ private fun BrowseTab(
                 trailing = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (visit != null && visit < 0) StatusChip("连接失败", StatusKind.ERROR)
-                        OverflowMenu(serverMenu(s))
+                        OverflowMenu(
+                            serverMenu(s),
+                            focusableOnTv = false,
+                            externalOpen = menuOpen,
+                            onExternalDismiss = { menuOpen = false },
+                        )
                     }
                 },
+                onSecondaryClick = { menuOpen = true },
                 onClick = { openRemote(s) },
             )
         }
@@ -1317,16 +1327,17 @@ private fun RemoveRecentButton(onRemove: () -> Unit) {
     }
 }
 
-/** 首页「继续观看 / 继续收听 / 继续阅读」卡片右上角的删除按钮 */
+/** 首页「继续观看 / 继续收听 / 继续阅读」卡片右上角的删除按钮（电视端通过菜单键触发，避免卡片内部嵌套焦点节点） */
 @Composable
 private fun TileRemoveButton(onRemove: () -> Unit, modifier: Modifier = Modifier) {
+    val tv = LocalTv.current
     Box(
         modifier
             .padding(5.dp)
             .size(22.dp)
             .background(Color(0x88000000), CircleShape)
-            .tvFocusRing(CircleShape, fillBackground = true, scale = true)
             .clip(CircleShape)
+            .let { if (tv) it.focusProperties { canFocus = false } else it }
             .clickable(onClick = onRemove),
         contentAlignment = Alignment.Center,
     ) {
@@ -1337,6 +1348,7 @@ private fun TileRemoveButton(onRemove: () -> Unit, modifier: Modifier = Modifier
 /** 首页「收藏的文件夹」卡片：文件夹名 + 来源（本机或服务器名），「⋮」里取消收藏 */
 @Composable
 private fun FavoriteFolderTile(folder: FavoriteFolder, source: String, server: Server? = null, onRemove: () -> Unit, onClick: () -> Unit) {
+    var menuOpen by remember { mutableStateOf(false) }
     Row(
         Modifier
             .width(200.dp)
@@ -1347,6 +1359,7 @@ private fun FavoriteFolderTile(folder: FavoriteFolder, source: String, server: S
                 tint = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.76f),
                 enableBackdrop = false,
             )
+            .tvSecondaryClick(allowDpadRight = false) { menuOpen = true }
             .clickable(onClick = onClick)
             .padding(start = 12.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1357,29 +1370,50 @@ private fun FavoriteFolderTile(folder: FavoriteFolder, source: String, server: S
             Text(folder.title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
             Text(source, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        OverflowMenu(listOf(MenuAction("取消收藏", onClick = onRemove)), compact = true)
+        OverflowMenu(
+            listOf(MenuAction("取消收藏", onClick = onRemove)),
+            compact = true,
+            focusableOnTv = false,
+            externalOpen = menuOpen,
+            onExternalDismiss = { menuOpen = false },
+        )
     }
 }
 
 /** 歌曲卡片（首页继续收听、我的 → 最近听过的音乐）：方形封面 + 歌名；positionMs 为没听完时的进度 */
 @Composable
 private fun SongTile(entry: MediaEntry, positionMs: Long = 0, onRemove: (() -> Unit)? = null, onClick: () -> Unit) {
-    Column(Modifier.width(110.dp).tvFocusRing(MaterialTheme.shapes.medium, scale = true).clip(MaterialTheme.shapes.medium).clickable(onClick = onClick)) {
-        Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(MaterialTheme.shapes.medium)) {
-            MediaThumbnail(entry, Modifier.fillMaxSize())
-            if (onRemove != null) TileRemoveButton(onRemove, Modifier.align(Alignment.TopEnd))
-            val d = entry.durationMs
-            if (d > 0 && positionMs > 5_000 && positionMs < d - 10_000) {
-                Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(3.dp).background(Color(0x66000000))) {
-                    Box(Modifier.fillMaxWidth(positionMs.toFloat() / d).height(3.dp).background(Orange))
+    var menuOpen by remember { mutableStateOf(false) }
+    Box {
+        Column(
+            Modifier
+                .width(110.dp)
+                .tvFocusRing(MaterialTheme.shapes.medium, scale = true)
+                .clip(MaterialTheme.shapes.medium)
+                .tvSecondaryClick(allowDpadRight = false, onSecondaryClick = if (onRemove != null) ({ menuOpen = true }) else null)
+                .clickable(onClick = onClick),
+        ) {
+            Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(MaterialTheme.shapes.medium)) {
+                MediaThumbnail(entry, Modifier.fillMaxSize())
+                if (onRemove != null) TileRemoveButton(onRemove, Modifier.align(Alignment.TopEnd))
+                val d = entry.durationMs
+                if (d > 0 && positionMs > 5_000 && positionMs < d - 10_000) {
+                    Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(3.dp).background(Color(0x66000000))) {
+                        Box(Modifier.fillMaxWidth(positionMs.toFloat() / d).height(3.dp).background(Orange))
+                    }
                 }
             }
+            // 留出左右边距，不被卡片的圆角裁掉
+            Text(
+                entry.displayTitle, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+            )
         }
-        // 留出左右边距，不被卡片的圆角裁掉
-        Text(
-            entry.displayTitle, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall,
-            modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-        )
+        if (onRemove != null) {
+            AppMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                DropdownMenuItem(text = { Text("删除这条记录") }, onClick = { menuOpen = false; onRemove() })
+            }
+        }
     }
 }
 
@@ -1393,23 +1427,36 @@ private data class ReadingItem(
 /** 「继续阅读」卡片：优先用漫画首页或电子书插图；还没有读过的旧记录才显示类型图标。 */
 @Composable
 private fun ReadingTile(r: ReadingItem) {
-    Column(Modifier.width(110.dp).tvFocusRing(MaterialTheme.shapes.medium, scale = true).clip(MaterialTheme.shapes.medium).clickable(onClick = r.open)) {
-        Box(
-            Modifier.fillMaxWidth().aspectRatio(3f / 4f).clip(MaterialTheme.shapes.medium).background(MaterialTheme.colorScheme.surfaceContainerHigh),
-            contentAlignment = Alignment.Center,
+    var menuOpen by remember { mutableStateOf(false) }
+    Box {
+        Column(
+            Modifier
+                .width(110.dp)
+                .tvFocusRing(MaterialTheme.shapes.medium, scale = true)
+                .clip(MaterialTheme.shapes.medium)
+                .tvSecondaryClick(allowDpadRight = false) { menuOpen = true }
+                .clickable(onClick = r.open),
         ) {
-            ReadingThumbnail(r.thumbnail, r.sourceUrl, r.book, Modifier.fillMaxSize())
-            TileRemoveButton(r.remove, Modifier.align(Alignment.TopEnd))
+            Box(
+                Modifier.fillMaxWidth().aspectRatio(3f / 4f).clip(MaterialTheme.shapes.medium).background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                contentAlignment = Alignment.Center,
+            ) {
+                ReadingThumbnail(r.thumbnail, r.sourceUrl, r.book, Modifier.fillMaxSize())
+                TileRemoveButton(r.remove, Modifier.align(Alignment.TopEnd))
+            }
+            Text(
+                r.title, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 4.dp),
+            )
+            Text(
+                (if (r.book) "电子书 · " else "漫画 · ") + r.progress, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 4.dp, end = 4.dp, bottom = 4.dp),
+            )
         }
-        Text(
-            r.title, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall,
-            modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 4.dp),
-        )
-        Text(
-            (if (r.book) "电子书 · " else "漫画 · ") + r.progress, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(start = 4.dp, end = 4.dp, bottom = 4.dp),
-        )
+        AppMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+            DropdownMenuItem(text = { Text("删除这条记录") }, onClick = { menuOpen = false; r.remove() })
+        }
     }
 }
 
@@ -1448,26 +1495,39 @@ private fun ResumeTile(item: HistoryItem, settings: com.aisub.player.AppSettings
         if (cover == null && online) cover = com.aisub.player.meta.VideoCovers.find(context, settings, item.entry)
     }
     var coverFailed by remember(cover) { mutableStateOf(false) }
-    Column(Modifier.width(180.dp).tvFocusRing(MaterialTheme.shapes.medium, scale = true).clip(MaterialTheme.shapes.medium).clickable(onClick = onClick)) {
-        Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(MaterialTheme.shapes.medium)) {
-            if (cover != null && !coverFailed) {
-                NetImage(cover, Modifier.fillMaxSize(), maxSize = 480, onError = { coverFailed = true })
-            } else {
-                MediaThumbnail(item.entry, Modifier.fillMaxSize())
-            }
-            TileRemoveButton(onRemove, Modifier.align(Alignment.TopEnd))
-            val d = item.entry.durationMs
-            if (d > 0) {
-                Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(3.dp).background(Color(0x66000000))) {
-                    Box(Modifier.fillMaxWidth((item.positionMs.toFloat() / d).coerceIn(0f, 1f)).height(3.dp).background(Orange))
+    var menuOpen by remember { mutableStateOf(false) }
+    Box {
+        Column(
+            Modifier
+                .width(180.dp)
+                .tvFocusRing(MaterialTheme.shapes.medium, scale = true)
+                .clip(MaterialTheme.shapes.medium)
+                .tvSecondaryClick(allowDpadRight = false) { menuOpen = true }
+                .clickable(onClick = onClick),
+        ) {
+            Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(MaterialTheme.shapes.medium)) {
+                if (cover != null && !coverFailed) {
+                    NetImage(cover, Modifier.fillMaxSize(), maxSize = 480, onError = { coverFailed = true })
+                } else {
+                    MediaThumbnail(item.entry, Modifier.fillMaxSize())
+                }
+                TileRemoveButton(onRemove, Modifier.align(Alignment.TopEnd))
+                val d = item.entry.durationMs
+                if (d > 0) {
+                    Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(3.dp).background(Color(0x66000000))) {
+                        Box(Modifier.fillMaxWidth((item.positionMs.toFloat() / d).coerceIn(0f, 1f)).height(3.dp).background(Orange))
+                    }
                 }
             }
+            Text(item.entry.displayTitle, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 4.dp))
+            Text(
+                "看到 ${formatDuration(item.positionMs)}", style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
-        Text(item.entry.displayTitle, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 4.dp))
-        Text(
-            "看到 ${formatDuration(item.positionMs)}", style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        AppMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+            DropdownMenuItem(text = { Text("删除这条记录") }, onClick = { menuOpen = false; onRemove() })
+        }
     }
 }
 

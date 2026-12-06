@@ -46,6 +46,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
@@ -60,21 +61,44 @@ import com.aisub.player.media.formatSize
 
 data class MenuAction(val label: String, val enabled: Boolean = true, val onClick: () -> Unit)
 
-/** 右侧"⋮"菜单按钮。compact 用于卡片内，触控区域更小、不抢文件名的视觉注意力。 */
+/** 右侧"⋮"菜单按钮。compact 用于卡片内；focusableOnTv=false 用于已聚焦行/卡片内部，避免电视端父子嵌套焦点冲突。 */
 @Composable
-fun OverflowMenu(actions: List<MenuAction>, modifier: Modifier = Modifier, compact: Boolean = false) {
-    var open by remember { mutableStateOf(false) }
+fun OverflowMenu(
+    actions: List<MenuAction>,
+    modifier: Modifier = Modifier,
+    compact: Boolean = false,
+    focusableOnTv: Boolean = true,
+    externalOpen: Boolean = false,
+    onExternalDismiss: () -> Unit = {},
+) {
+    var internalOpen by remember { mutableStateOf(false) }
+    val open = internalOpen || externalOpen
+    val dismiss = {
+        internalOpen = false
+        if (externalOpen) onExternalDismiss()
+    }
+    val tv = LocalTv.current
     Box(modifier) {
-        IconButton(onClick = { open = true }, modifier = if (compact) Modifier.size(32.dp) else Modifier) {
+        IconButton(
+            onClick = { internalOpen = true },
+            modifier = (if (compact) Modifier.size(32.dp) else Modifier)
+                .let {
+                    if (tv && !focusableOnTv) {
+                        it.focusProperties { canFocus = false }
+                    } else {
+                        it.tvFocusRing(CircleShape)
+                    }
+                },
+        ) {
             Icon(
                 AppIcons.MoreVert, contentDescription = "更多",
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = if (compact) Modifier.size(18.dp) else Modifier,
             )
         }
-        AppMenu(expanded = open, onDismissRequest = { open = false }) {
+        AppMenu(expanded = open, onDismissRequest = dismiss) {
             actions.forEach { a ->
-                DropdownMenuItem(text = { Text(a.label) }, enabled = a.enabled, onClick = { open = false; a.onClick() })
+                DropdownMenuItem(text = { Text(a.label) }, enabled = a.enabled, onClick = { dismiss(); a.onClick() })
             }
         }
     }
@@ -357,6 +381,7 @@ fun StatusChip(text: String, kind: StatusKind) {
 }
 
 /** 列表行：图标 + 标题 + 说明 + 尾部内容（状态、菜单）。设置页、来源列表通用。 */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ListRow(
     title: String,
@@ -367,11 +392,24 @@ fun ListRow(
     trailing: (@Composable () -> Unit)? = null,
     titleMaxLines: Int = 1,
     subtitleMaxLines: Int = 2,
+    onSecondaryClick: (() -> Unit)? = null,
     onClick: (() -> Unit)? = null,
 ) {
     Row(
         Modifier.fillMaxWidth()
-            .then(if (onClick != null) Modifier.tvFocusRing(MaterialTheme.shapes.small).clickable(onClick = onClick) else Modifier)
+            .then(
+                if (onClick != null) {
+                    Modifier
+                        .tvFocusRing(MaterialTheme.shapes.small)
+                        .tvSecondaryClick(allowDpadRight = true, onSecondaryClick = onSecondaryClick)
+                        .let {
+                            if (onSecondaryClick != null) it.combinedClickable(onClick = onClick, onLongClick = onSecondaryClick)
+                            else it.clickable(onClick = onClick)
+                        }
+                } else {
+                    Modifier
+                },
+            )
             .heightIn(min = 56.dp)
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -465,10 +503,12 @@ fun VideoCard(
     onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit,
 ) {
+    var menuOpen by remember { mutableStateOf(false) }
+    val secondaryAction = onLongClick ?: if (menu.isNotEmpty() && selected == null) ({ menuOpen = true }) else null
     Column(
         Modifier.tvFocusRing(MaterialTheme.shapes.medium, scale = true).clip(MaterialTheme.shapes.medium)
-            .tvSecondaryClick(allowDpadRight = false, onSecondaryClick = onLongClick)
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .tvSecondaryClick(allowDpadRight = false, onSecondaryClick = secondaryAction)
+            .combinedClickable(onClick = onClick, onLongClick = secondaryAction)
             .background(if (selected == true) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
             .padding(6.dp),
     ) {
@@ -496,7 +536,9 @@ fun VideoCard(
                 style = MaterialTheme.typography.bodyMedium,
                 modifier = Modifier.weight(1f).padding(start = 2.dp, top = 4.dp),
             )
-            if (menu.isNotEmpty() && selected == null) OverflowMenu(menu, compact = true)
+            if (menu.isNotEmpty() && selected == null) {
+                OverflowMenu(menu, compact = true, focusableOnTv = false, externalOpen = menuOpen, onExternalDismiss = { menuOpen = false })
+            }
         }
     }
 }
@@ -512,10 +554,12 @@ fun MediaRow(
     onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit,
 ) {
+    var menuOpen by remember { mutableStateOf(false) }
+    val secondaryAction = onLongClick ?: if (menu.isNotEmpty() && selected == null) ({ menuOpen = true }) else null
     Row(
         Modifier.fillMaxWidth().tvFocusRing(MaterialTheme.shapes.small)
-            .tvSecondaryClick(allowDpadRight = true, onSecondaryClick = onLongClick)
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .tvSecondaryClick(allowDpadRight = true, onSecondaryClick = secondaryAction)
+            .combinedClickable(onClick = onClick, onLongClick = secondaryAction)
             .background(if (selected == true) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
             .padding(start = 16.dp, top = 8.dp, bottom = 8.dp, end = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -535,16 +579,24 @@ fun MediaRow(
                 .filter { it.isNotEmpty() }.joinToString(" · ")
             if (info.isNotEmpty()) Text(info, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
         }
-        if (menu.isNotEmpty() && selected == null) OverflowMenu(menu) else Spacer(Modifier.width(12.dp))
+        if (menu.isNotEmpty() && selected == null) {
+            OverflowMenu(menu, focusableOnTv = false, externalOpen = menuOpen, onExternalDismiss = { menuOpen = false })
+        } else {
+            Spacer(Modifier.width(12.dp))
+        }
     }
 }
 
 /** 列表里的一行文件夹。 */
 @Composable
 fun FolderRow(name: String, subtitle: String? = null, menu: List<MenuAction> = emptyList(), onClick: () -> Unit) {
+    var menuOpen by remember { mutableStateOf(false) }
     ListRow(
         title = name, subtitle = subtitle, icon = AppIcons.Folder, mutedIcon = true, titleMaxLines = Int.MAX_VALUE,
-        trailing = if (menu.isEmpty()) null else ({ OverflowMenu(menu) }),
+        trailing = if (menu.isEmpty()) null else ({
+            OverflowMenu(menu, focusableOnTv = false, externalOpen = menuOpen, onExternalDismiss = { menuOpen = false })
+        }),
+        onSecondaryClick = if (menu.isEmpty()) null else ({ menuOpen = true }),
         onClick = onClick,
     )
 }

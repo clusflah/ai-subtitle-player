@@ -54,7 +54,9 @@ class OpenListClient(private val server: Server) : RemoteClient {
             val playUrl = if (isDir) null
             else "$base/d" + encodePath(itemPath) + if (sign.isNotEmpty()) "?sign=$sign" else ""
             RemoteItem(name, itemPath, isDir, o.optLong("size"), playUrl)
-        }.sortedWith(compareBy({ !it.isDir }, { it.name.lowercase() }))
+        }
+            .distinctBy { (if (it.isDir) "d:" else "f:") + it.path }
+            .sortedWith(compareBy({ !it.isDir }, { it.name.lowercase() }))
     }
 
     /** 按关键词检索 OpenList 中的视频或剧集目录；若服务端未开启全局索引则回退扫描根目录。 */

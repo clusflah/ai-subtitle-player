@@ -270,7 +270,7 @@ object RecommendationEngine {
             }
         }
 
-        val finalItems = deduped.values.take(16).toList()
+        val finalItems = deduped.values.distinctBy { it.id }.take(16).toList()
         if (finalItems.isNotEmpty()) {
             similarCache[cacheKey] = finalItems
         }
@@ -385,7 +385,7 @@ object RecommendationEngine {
                         inLibraryName = libHit?.library?.name,
                     )
                 }
-            }.awaitAll()
+            }.awaitAll().distinctBy { it.item.id }
         }
 
         aiCache[cacheKey] = enriched
@@ -510,7 +510,7 @@ object RecommendationEngine {
                         inLibraryName = libHit?.library?.name,
                     )
                 }
-            }.awaitAll()
+            }.awaitAll().distinctBy { it.item.id }
         }
 
         if (excludeTitles.isEmpty()) {

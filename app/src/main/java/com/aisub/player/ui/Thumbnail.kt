@@ -1,8 +1,10 @@
 package com.aisub.player.ui
 
+import android.content.ComponentCallbacks2
 import android.content.ContentUris
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
@@ -25,6 +27,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -33,21 +36,47 @@ import com.aisub.player.media.MediaEntry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-private object ThumbCache {
-    private val cache = LruCache<String, ImageBitmap>(120)
+internal object ThumbCache {
+    private val cache = object : LruCache<String, ImageBitmap>(defaultThumbCacheBytes()) {
+        override fun sizeOf(key: String, value: ImageBitmap) =
+            value.asAndroidBitmap().allocationByteCount.coerceAtLeast(1)
+    }
+
+    private fun defaultThumbCacheBytes(): Int {
+        val maxHeap = Runtime.getRuntime().maxMemory().coerceAtLeast(32L * 1024 * 1024)
+        return (maxHeap / 12L).coerceIn(4L * 1024 * 1024, 12L * 1024 * 1024).toInt()
+    }
+
+    @Suppress("DEPRECATION")
+    fun trimMemory(level: Int) {
+        when {
+            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+                level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> cache.evictAll()
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> cache.trimToSize(cache.maxSize() / 2)
+        }
+    }
 
     fun forget(uri: String) {
         cache.remove(uri)
+    }
+
+    fun clearMemoryCache() {
+        cache.evictAll()
     }
 
     @Suppress("DEPRECATION")
     fun load(context: Context, uriString: String): ImageBitmap? {
         cache.get(uriString)?.let { return it }
         val uri = Uri.parse(uriString)
-        // 网络、网盘、媒体服务器的视频：用播放时截下的画面（见 HistoryThumbs）
+        // 网络、网盘、媒体服务器的视频：用播放时截下的画面（见 HistoryThumbs），按 320px 降采样防止原画大图撑爆电视堆内存
         if (uri.scheme != "content") {
             val file = HistoryThumbs.file(context, uriString).takeIf { it.exists() } ?: return null
-            return android.graphics.BitmapFactory.decodeFile(file.path)?.asImageBitmap()?.also { cache.put(uriString, it) }
+            return try {
+                decodeSampledFile(file.path, maxSize = 320)?.asImageBitmap()?.also { cache.put(uriString, it) }
+            } catch (_: OutOfMemoryError) {
+                cache.evictAll()
+                null
+            }
         }
         val bitmap: Bitmap? = try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -57,10 +86,24 @@ private object ThumbCache {
                     context.contentResolver, ContentUris.parseId(uri), MediaStore.Video.Thumbnails.MINI_KIND, null,
                 )
             }
-        } catch (e: Exception) {
+        } catch (_: OutOfMemoryError) {
+            cache.evictAll()
+            null
+        } catch (_: Exception) {
             null
         }
         return bitmap?.asImageBitmap()?.also { cache.put(uriString, it) }
+    }
+
+    private fun decodeSampledFile(path: String, maxSize: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        val longest = maxOf(bounds.outWidth, bounds.outHeight)
+        while (longest / (sample * 2) >= maxSize) sample *= 2
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        return BitmapFactory.decodeFile(path, opts)
     }
 }
 

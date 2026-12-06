@@ -12,6 +12,7 @@ class VoxtitleApp : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        com.aisub.player.ui.ImageLoader.configureForDevice(this)
         // Android 6.0 (API 23)：在加载任何第三方 .so 前先注册缺失的 API 24 Fortify 全局符号
         if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.N) {
             runCatching { System.loadLibrary("bionic_compat23") }
@@ -33,6 +34,18 @@ class VoxtitleApp : Application() {
             override fun onAvailable(network: Network) = Endpoints.invalidate()
             override fun onLost(network: Network) = Endpoints.invalidate()
         })
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        com.aisub.player.ui.ImageLoader.trimMemory(level)
+        com.aisub.player.ui.ThumbCache.trimMemory(level)
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        com.aisub.player.ui.ImageLoader.clearMemoryCache()
+        com.aisub.player.ui.ThumbCache.clearMemoryCache()
     }
 
     companion object {

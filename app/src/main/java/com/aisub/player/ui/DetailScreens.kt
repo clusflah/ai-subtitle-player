@@ -393,7 +393,10 @@ fun RemoteFolderScreen(
             }
             list == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
             else -> {
-                val shown = list.filter { it.isDir } + list.filter { !it.isDir && it.playUrl != null }
+                val shown = remember(list) {
+                    (list.filter { it.isDir } + list.filter { !it.isDir && it.playUrl != null })
+                        .distinctBy { (if (it.isDir) "d:" else "f:") + it.path }
+                }
                 when {
                     shown.isEmpty() -> EmptyState("这个文件夹是空的", icon = AppIcons.Folder)
                     posterWall && shown.any { it.meta != null } -> PosterWall(shown, settings, ::itemMenu, ::open)
