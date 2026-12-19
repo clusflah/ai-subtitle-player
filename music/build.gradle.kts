@@ -15,8 +15,8 @@ android {
         applicationId = "com.voxmusic.app"
         minSdk = 23
         targetSdk = 36
-        versionCode = 27
-        versionName = "1.0.26"
+        versionCode = 28
+        versionName = "1.0.27"
     }
 
     signingConfigs {

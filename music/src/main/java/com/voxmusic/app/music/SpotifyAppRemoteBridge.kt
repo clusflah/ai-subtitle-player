@@ -1347,6 +1347,7 @@ object SpotifyAppRemoteBridge {
             album = if (wantUri == null || curUri == wantUri) tr?.album?.name.orEmpty() else "",
             coverUrl = if (wantUri == null || curUri == wantUri) coverUrl else null,
             ended = naturalEnded,
+            trackIdentityVerified = wantUri != null && curUri == wantUri,
         )
         WebStreamingMusic.dispatchSnapshotObj(snap)
     }

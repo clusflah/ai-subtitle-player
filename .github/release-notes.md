@@ -1,4 +1,10 @@
-## 本版更新（2.10.52）
+## 本版更新（2.10.53）
+
+- **修复流媒体歌曲播放数秒后自动跳转下一首、无法完整播放的问题（Android / TV）**：
+  - 为流媒体播放快照增加底层曲目身份校验标记（`trackIdentityVerified`）：当 Spotify 官方客户端联动（`SpotifyAppRemote`）已核验当前正在播放目标 `spotify:track:...` URI 或原生直连引擎播放单曲时，不再因客户端动态刷新本地化/跨语种歌名（如 `Anemone - Lament Collection Ver.` 刷新为 `Anemone - Lament Collection English Ver.`）误判为底层私自连播而提前切歌；
+  - 加固网页兜底播放引擎的歌名版本后缀归一化与起播前 3 秒元数据加载窗口，彻底消除版本后缀与初期元数据刷新引发的 5 秒误切歌问题。
+
+## 2.10.52 更新
 
 - **修复电视端在推荐界面滚动、在网盘内容列表滚动时闪退的问题（Android TV）**：
   - 升级 Jetpack Compose 运行时与基础组件至 `1.8.3`（`compose-bom:2025.07.00`），修复电视遥控器方向键高速滚动 `LazyColumn` / `LazyRow` / `LazyVerticalGrid` 时越界焦点搜索（`TwoDimensionalFocusSearch` / `BeyondBoundsLayout`）引起的节点分离异常与除零崩溃，完整保留 Android 6.0 兼容性；

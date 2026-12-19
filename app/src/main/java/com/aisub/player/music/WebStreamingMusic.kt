@@ -179,6 +179,7 @@ object WebStreamingMusic {
         val coverUrl: String? = null,
         val ended: Boolean = false,
         val error: String? = null,
+        val trackIdentityVerified: Boolean = false,
     )
 
     data class FavoriteSyncResult(
@@ -2110,6 +2111,7 @@ object WebStreamingMusic {
                     coverUrl = currentCoverUrl,
                     ended = isEnded,
                     error = errorMsg,
+                    trackIdentityVerified = true,
                 ),
             )
         }

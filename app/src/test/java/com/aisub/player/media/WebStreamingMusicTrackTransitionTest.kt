@@ -130,6 +130,41 @@ class WebStreamingMusicTrackTransitionTest {
                 sinceUserSeekMs = 60_000L,
             ),
         )
+
+        // 同一首歌在播放中途刷新为本地化版本名（如 Lament Collection Ver. -> Lament Collection English Ver.）不误判切歌
+        val jpVer = WebStreamingMusicPlayer.normalizeTrackTitle("Anemone - Lament Collection Ver.")
+        val enVer = WebStreamingMusicPlayer.normalizeTrackTitle("Anemone - Lament Collection English Ver.")
+        assertFalse(
+            WebStreamingMusicPlayer.detectNaturalTrackEnd(
+                snapEnded = false,
+                snapPlaying = true,
+                snapPositionMs = 5_200L,
+                effectiveDurationMs = 200_813L,
+                maxPosReachedMs = 5_200L,
+                confirmedTitleNorm = jpVer,
+                expectedTitleNorm = jpVer,
+                incomingTitleNorm = enVer,
+                inSeekHold = false,
+                sinceUserSeekMs = 60_000L,
+            ),
+        )
+
+        // 底层已按曲目 URI 精确核验时，跨语种标题刷新不触发网页标题启发式误切歌
+        assertFalse(
+            WebStreamingMusicPlayer.detectNaturalTrackEnd(
+                snapEnded = false,
+                snapPlaying = true,
+                snapPositionMs = 5_200L,
+                effectiveDurationMs = 200_813L,
+                maxPosReachedMs = 5_200L,
+                confirmedTitleNorm = WebStreamingMusicPlayer.normalizeTrackTitle("花の塔"),
+                expectedTitleNorm = WebStreamingMusicPlayer.normalizeTrackTitle("花の塔"),
+                incomingTitleNorm = WebStreamingMusicPlayer.normalizeTrackTitle("Tower of Flower"),
+                inSeekHold = false,
+                sinceUserSeekMs = 60_000L,
+                trackIdentityVerified = true,
+            ),
+        )
     }
 
     @Test

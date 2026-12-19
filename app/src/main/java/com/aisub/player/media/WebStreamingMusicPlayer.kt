@@ -167,6 +167,7 @@ class WebStreamingMusicPlayer(
             incomingTitleNorm = incomingTitleNorm,
             inSeekHold = nowWall < seekHoldUntilMs,
             sinceUserSeekMs = (nowElapsed - lastUserSeekElapsedMs).coerceAtLeast(0L),
+            trackIdentityVerified = snap.trackIdentityVerified,
         )
         if (naturalEnd && !trackTransitionPending && playWhenReady) {
             trackTransitionPending = true
@@ -182,10 +183,15 @@ class WebStreamingMusicPlayer(
             currentPosMs = snap.positionMs
             if (snap.positionMs > maxPosReachedMs) maxPosReachedMs = snap.positionMs
         }
-        if (confirmedSnapTitleNorm.isEmpty() && incomingTitleNorm.isNotEmpty() &&
-            (maxPosReachedMs >= 3_000L || (expectedTrackTitleNorm.isNotEmpty() && titlesLooselyMatch(expectedTrackTitleNorm, incomingTitleNorm)))
+        if (incomingTitleNorm.isNotEmpty() &&
+            (maxPosReachedMs < 3_000L || confirmedSnapTitleNorm.isEmpty())
         ) {
-            confirmedSnapTitleNorm = incomingTitleNorm
+            if (maxPosReachedMs >= 3_000L ||
+                confirmedSnapTitleNorm.isNotEmpty() ||
+                (expectedTrackTitleNorm.isNotEmpty() && titlesLooselyMatch(expectedTrackTitleNorm, incomingTitleNorm))
+            ) {
+                confirmedSnapTitleNorm = incomingTitleNorm
+            }
         }
 
         val isNearEnd = effectiveDurMs > 15_000L && maxPosReachedMs > 5_000L && snap.positionMs >= effectiveDurMs - 1_500L
@@ -651,10 +657,24 @@ class WebStreamingMusicPlayer(
 
     companion object {
         private const val EXTERNAL_SYNC_GRACE_MS = 1_000L
+        private val TITLE_PUNCT_REGEX = Regex("[\\s\\-_()（）\\[\\]【】《》·.,，。!?！？'\"/]+")
+        private val TITLE_PAREN_DECOR_REGEX = Regex(
+            "(?i)\\s*[\\(（\\[【][^\\)）\\]】]*(?:ver\\.?|version|remaster(?:ed)?|live|remix|acoustic|edit|mix|edition|official|mv|lyric|feat\\.?|ft\\.?|版|伴奏)[^\\)）\\]】]*[\\)）\\]】]",
+        )
+        private val TITLE_DASH_DECOR_REGEX = Regex(
+            "(?i)\\s*[-–—]\\s*[^-–—]*(?:ver\\.?|version|remaster(?:ed)?|live|remix|acoustic|edit|mix|edition|版|伴奏)\\s*$",
+        )
 
-        internal fun normalizeTrackTitle(raw: String?): String =
-            raw.orEmpty().trim().lowercase()
-                .replace(Regex("[\\s\\-_()（）\\[\\]【】《》·.,，。!?！？'\"/]+"), "")
+        internal fun normalizeTrackTitle(raw: String?): String {
+            val trimmed = raw.orEmpty().trim()
+            if (trimmed.isEmpty()) return ""
+            val stripped = trimmed
+                .replace(TITLE_PAREN_DECOR_REGEX, "")
+                .replace(TITLE_DASH_DECOR_REGEX, "")
+                .trim()
+            val normCore = stripped.lowercase().replace(TITLE_PUNCT_REGEX, "")
+            return normCore.ifEmpty { trimmed.lowercase().replace(TITLE_PUNCT_REGEX, "") }
+        }
 
         internal fun titlesLooselyMatch(aNorm: String, bNorm: String): Boolean {
             if (aNorm.isEmpty() || bNorm.isEmpty()) return true
@@ -679,6 +699,7 @@ class WebStreamingMusicPlayer(
             incomingTitleNorm: String,
             inSeekHold: Boolean,
             sinceUserSeekMs: Long,
+            trackIdentityVerified: Boolean = false,
         ): Boolean {
             if (snapEnded) return true
             if (effectiveDurationMs > 15_000L &&
@@ -696,7 +717,8 @@ class WebStreamingMusicPlayer(
             ) {
                 return true
             }
-            if (maxPosReachedMs > 5_000L &&
+            if (!trackIdentityVerified &&
+                maxPosReachedMs > 5_000L &&
                 confirmedTitleNorm.isNotEmpty() &&
                 incomingTitleNorm.isNotEmpty() &&
                 !titlesLooselyMatch(confirmedTitleNorm, incomingTitleNorm) &&

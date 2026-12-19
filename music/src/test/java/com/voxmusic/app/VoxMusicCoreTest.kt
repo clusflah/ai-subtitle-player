@@ -554,6 +554,43 @@ class VoxMusicCoreTest {
                 sinceUserSeekMs = 30_000L,
             ),
         )
+
+        // 同曲目在 Spotify/网页端切换本地化版本后缀（如 Lament Collection Ver. -> Lament Collection English Ver.）不误切歌
+        val jpVer = WebStreamingMusicPlayer.normalizeTrackTitle("Anemone - Lament Collection Ver.")
+        val enVer = WebStreamingMusicPlayer.normalizeTrackTitle("Anemone - Lament Collection English Ver.")
+        assertEquals(
+            false,
+            WebStreamingMusicPlayer.detectNaturalTrackEnd(
+                snapEnded = false,
+                snapPlaying = true,
+                snapPositionMs = 5_200L,
+                effectiveDurationMs = 200_813L,
+                maxPosReachedMs = 5_200L,
+                confirmedTitleNorm = jpVer,
+                expectedTitleNorm = jpVer,
+                incomingTitleNorm = enVer,
+                inSeekHold = false,
+                sinceUserSeekMs = 30_000L,
+            ),
+        )
+
+        // 已由底层引擎按曲目 URI 精确核验（如 SpotifyAppRemote 同 track.uri）时，即便跨语种译名完全不同也绝不误切歌
+        assertEquals(
+            false,
+            WebStreamingMusicPlayer.detectNaturalTrackEnd(
+                snapEnded = false,
+                snapPlaying = true,
+                snapPositionMs = 5_200L,
+                effectiveDurationMs = 200_813L,
+                maxPosReachedMs = 5_200L,
+                confirmedTitleNorm = WebStreamingMusicPlayer.normalizeTrackTitle("花の塔"),
+                expectedTitleNorm = WebStreamingMusicPlayer.normalizeTrackTitle("花の塔"),
+                incomingTitleNorm = WebStreamingMusicPlayer.normalizeTrackTitle("Tower of Flower"),
+                inSeekHold = false,
+                sinceUserSeekMs = 30_000L,
+                trackIdentityVerified = true,
+            ),
+        )
     }
 
     @Test
