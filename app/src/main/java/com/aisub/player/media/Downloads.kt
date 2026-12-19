@@ -45,6 +45,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 enum class DownloadStatus(val label: String) {
     QUEUED("等待中"),
@@ -160,6 +161,8 @@ object Downloads {
 
     private val activeJobs = ConcurrentHashMap<String, CoroutineJob>()
     private val activeCalls = ConcurrentHashMap<String, Call>()
+    private val activeRunTokens = ConcurrentHashMap<String, Long>()
+    private val runTokenSeq = AtomicLong(0L)
 
     @Volatile private var appContext: Context? = null
     @Volatile private var initialized = false
@@ -517,6 +520,7 @@ object Downloads {
     }
 
     private fun cancelRunning(taskId: String) {
+        activeRunTokens.remove(taskId)
         activeCalls.remove(taskId)?.cancel()
         activeJobs.remove(taskId)?.cancel()
     }
@@ -532,7 +536,7 @@ object Downloads {
                 for (i in list.indices.reversed()) {
                     if (slots <= 0) break
                     val t = list[i]
-                    if (t.status == DownloadStatus.QUEUED && !activeJobs.containsKey(t.id)) {
+                    if (t.status == DownloadStatus.QUEUED && !activeRunTokens.containsKey(t.id)) {
                         val started = t.copy(
                             status = DownloadStatus.DOWNLOADING,
                             error = null,
@@ -551,18 +555,21 @@ object Downloads {
             }
         }
         for (task in toStart) {
+            val runToken = runTokenSeq.incrementAndGet()
+            activeRunTokens[task.id] = runToken
             val job = scope.launch {
-                runTask(ctx, task.id)
+                runTask(ctx, task.id, runToken)
             }
             activeJobs[task.id] = job
         }
         updateNotification(ctx, force = true)
     }
 
-    private suspend fun runTask(ctx: Context, taskId: String) {
+    private suspend fun runTask(ctx: Context, taskId: String, runToken: Long) {
+        val isCurrentRun = { activeRunTokens[taskId] == runToken }
         try {
             val snapshot = synchronized(lock) { _tasks.value.firstOrNull { it.id == taskId } } ?: return
-            if (snapshot.status != DownloadStatus.DOWNLOADING) return
+            if (snapshot.status != DownloadStatus.DOWNLOADING || !isCurrentRun()) return
 
             val partFile = File(snapshot.partPath.ifEmpty { File(partDir(ctx), "$taskId.part").absolutePath })
             partFile.parentFile?.mkdirs()
@@ -577,7 +584,7 @@ object Downloads {
             val client = httpClientOverride ?: cloudHttp
 
             // 第一次请求（如有本地分片则携带 Range 请求断点续传）
-            var response = executeDownloadRequest(client, taskId, realUrl, headers, existingBytes)
+            var response = executeDownloadRequest(client, taskId, runToken, realUrl, headers, existingBytes)
             try {
                 // 处理 416 Range Not Satisfiable
                 if (response.code == 416) {
@@ -585,6 +592,7 @@ object Downloads {
                     val rangeTotal = parseContentRangeTotal(contentRange)
                     response.close()
                     if (rangeTotal != null && rangeTotal > 0L && existingBytes >= rangeTotal) {
+                        if (!isCurrentRun()) throw CancellationException("已被新任务取代")
                         // 分片已经完整下载完毕，直接落盘完成
                         finalizeTask(ctx, taskId, snapshot, partFile, existingBytes)
                         return
@@ -592,7 +600,7 @@ object Downloads {
                     // 否则删除旧分片从头下载
                     partFile.delete()
                     existingBytes = 0L
-                    response = executeDownloadRequest(client, taskId, realUrl, headers, 0L)
+                    response = executeDownloadRequest(client, taskId, runToken, realUrl, headers, 0L)
                 }
 
                 if (!response.isSuccessful) {
@@ -630,7 +638,7 @@ object Downloads {
                     FileOutputStream(partFile, isPartial).use { output ->
                         val buf = ByteArray(1 shl 16)
                         while (true) {
-                            if (!coroutineContextActive() || !isTaskDownloading(taskId)) {
+                            if (!coroutineContextActive() || !isCurrentRun() || !isTaskDownloading(taskId)) {
                                 throw CancellationException("已暂停或取消")
                             }
                             val n = input.read(buf)
@@ -664,7 +672,7 @@ object Downloads {
                     }
                 }
 
-                if (!isTaskDownloading(taskId)) {
+                if (!isCurrentRun() || !isTaskDownloading(taskId)) {
                     throw CancellationException("已暂停或取消")
                 }
 
@@ -680,24 +688,28 @@ object Downloads {
             // 暂停或删除已经改好了状态，这里不要覆盖成失败
             throw e
         } catch (e: Exception) {
-            // 暂停/删除时主动 cancel OkHttp 也会抛 IOException("Canceled")，先检查最新状态
-            val latest = synchronized(lock) { _tasks.value.firstOrNull { it.id == taskId } }
-            if (latest != null && latest.status == DownloadStatus.DOWNLOADING) {
-                val partLen = latest.partPath.takeIf { it.isNotEmpty() }?.let { File(it) }
-                    ?.takeIf { it.exists() }?.length() ?: latest.downloadedBytes
-                updateTask(ctx, taskId, persist = true) {
-                    it.copy(
-                        status = DownloadStatus.FAILED,
-                        downloadedBytes = maxOf(it.downloadedBytes, partLen),
-                        speedBytesPerSec = 0L,
-                        error = e.message?.take(200) ?: e.toString(),
-                    )
+            // 暂停/删除时主动 cancel OkHttp 也会抛 IOException("Canceled")，先检查是否仍为当前执行代次与下载态
+            if (isCurrentRun() && coroutineContextActive()) {
+                val latest = synchronized(lock) { _tasks.value.firstOrNull { it.id == taskId } }
+                if (latest != null && latest.status == DownloadStatus.DOWNLOADING) {
+                    val partLen = latest.partPath.takeIf { it.isNotEmpty() }?.let { File(it) }
+                        ?.takeIf { it.exists() }?.length() ?: latest.downloadedBytes
+                    updateTask(ctx, taskId, persist = true) {
+                        it.copy(
+                            status = DownloadStatus.FAILED,
+                            downloadedBytes = maxOf(it.downloadedBytes, partLen),
+                            speedBytesPerSec = 0L,
+                            error = e.message?.take(200) ?: e.toString(),
+                        )
+                    }
                 }
             }
         } finally {
-            activeCalls.remove(taskId)
-            activeJobs.remove(taskId)
-            pumpQueue(ctx)
+            if (activeRunTokens.remove(taskId, runToken)) {
+                activeCalls.remove(taskId)
+                activeJobs.remove(taskId)
+                pumpQueue(ctx)
+            }
         }
     }
 
@@ -710,16 +722,23 @@ object Downloads {
     private fun executeDownloadRequest(
         client: OkHttpClient,
         taskId: String,
+        runToken: Long,
         realUrl: String,
         headers: Map<String, String>,
         rangeStart: Long,
     ): okhttp3.Response {
+        if (activeRunTokens[taskId] != runToken) {
+            throw CancellationException("已暂停或取消")
+        }
         val builder = Request.Builder().url(realUrl)
         headers.forEach { (k, v) -> builder.header(k, v) }
         if (rangeStart > 0L) {
             builder.header("Range", "bytes=$rangeStart-")
         }
         val call = client.newCall(builder.build())
+        if (activeRunTokens[taskId] != runToken) {
+            throw CancellationException("已暂停或取消")
+        }
         activeCalls[taskId] = call
         return call.execute()
     }
@@ -1019,6 +1038,7 @@ object Downloads {
 
     /** 仅供单元测试重置状态。 */
     internal fun resetForTest() {
+        activeRunTokens.clear()
         activeCalls.values.forEach { runCatching { it.cancel() } }
         activeCalls.clear()
         activeJobs.values.forEach { it.cancel() }

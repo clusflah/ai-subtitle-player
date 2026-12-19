@@ -21,6 +21,7 @@ import com.aisub.player.remote.cloud.ServerSection
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -28,6 +29,8 @@ import org.junit.Before
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class DesktopSeekAndEpisodeQueueTest {
@@ -294,5 +297,87 @@ class DesktopSeekAndEpisodeQueueTest {
         )
         val seasonEps = VideoQueueResolver.fetchSeasonEpisodes(fakeBrowser, ep)
         assertEquals(listOf("ep1", "ep2"), seasonEps.map { it.ratingKey })
+
+        // Plex 冷启动历史记录兜底：既不在 ServerProgress 也不在 hubs()，按剧名搜索恢复整季队列
+        val plexServer = Server(id = "plex-1", type = ServerType.PLEX, name = "Home Plex", baseUrl = "http://192.168.1.9:32400")
+        store.saveServer(plexServer)
+        val plexStart = MediaEntry(
+            uri = "cloud://plex-1/%2Flibrary%2Fparts%2F9916%2Ffile.mkv?n=ep16.mkv",
+            title = "风吹半夏 - S01E16 - 第 16 集.mkv",
+            isVideo = true,
+        )
+        val plexBrowser = object : MediaBrowser {
+            override suspend fun sections(): List<ServerSection> = emptyList()
+            override suspend fun hubs(): List<ServerHub> = emptyList()
+            override suspend fun library(sectionKey: String, sort: LibrarySort, unwatchedOnly: Boolean): List<ServerItem> = emptyList()
+            override suspend fun item(ratingKey: String): ServerItem? = null
+            override suspend fun search(query: String): List<ServerItem> = listOf(
+                ServerItem("show-fcbx", "show", "风吹半夏"),
+            )
+            override suspend fun children(ratingKey: String): List<ServerItem> = when (ratingKey) {
+                "show-fcbx" -> listOf(ServerItem("season-1", "season", "Season 1", index = 1))
+                "season-1" -> listOf(
+                    ServerItem("ep-15", "episode", "第 15 集", index = 15, parentIndex = 1, fileName = "风吹半夏 - S01E15.mkv", playUrl = "cloud://plex-1/%2Flibrary%2Fparts%2F9915%2Ffile.mkv?n=ep15.mkv"),
+                    ServerItem("ep-16", "episode", "第 16 集", index = 16, parentIndex = 1, fileName = "风吹半夏 - S01E16.mkv", playUrl = plexStart.uri),
+                    ServerItem("ep-17", "episode", "第 17 集", index = 17, parentIndex = 1, fileName = "风吹半夏 - S01E17.mkv", playUrl = "cloud://plex-1/%2Flibrary%2Fparts%2F9917%2Ffile.mkv?n=ep17.mkv"),
+                )
+                else -> emptyList()
+            }
+            override suspend fun setWatched(ratingKey: String, watched: Boolean) = Unit
+            override fun timeline(ratingKey: String, state: String, timeMs: Long, durationMs: Long) = Unit
+            override fun folderPath(section: ServerSection): String = section.key
+            override fun transcodeUrl(ratingKey: String): String = ""
+        }
+        val resolvedPlex = VideoQueueResolver.resolveFromMediaServer(store, plexStart, browserProvider = { plexBrowser })
+        assertNotNull(resolvedPlex)
+        assertEquals(3, resolvedPlex!!.entries.size)
+        assertEquals(1, resolvedPlex.index)
+        assertEquals(plexStart.uri, resolvedPlex.entries[1].uri)
+    }
+
+    @Test
+    fun desktopExoPlayerAutoAdvancesToAppendedNextEpisode() {
+        val ffmpeg = DesktopBinaryFinder.ensureFfmpeg()
+        assumeTrue(ffmpeg != null)
+        val ep1 = File(tempDir, "Show.S01E01.mp4")
+        val ep2 = File(tempDir, "Show.S01E02.mp4")
+        for ((f, freq) in listOf(ep1 to 440, ep2 to 660)) {
+            val proc = ProcessBuilder(
+                ffmpeg!!, "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc=size=320x180:rate=24",
+                "-f", "lavfi", "-i", "sine=frequency=$freq:sample_rate=48000",
+                "-t", "1.5",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "96k",
+                f.absolutePath,
+            ).redirectErrorStream(true).start()
+            assertEquals(0, proc.waitFor())
+        }
+
+        val player = DesktopExoPlayer(GlobalDesktopApp, DefaultDataSource.Factory(GlobalDesktopApp), DesktopBackendMode.MPV_LIBPLACEBO)
+        DesktopPlayerEngine.activePlayer = player
+        val transitionedToEp2 = CountDownLatch(1)
+        player.addListener(object : Player.Listener {
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                if (mediaItem?.mediaId == "ep2" && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
+                    transitionedToEp2.countDown()
+                }
+            }
+        })
+        try {
+            val item1 = MediaItem.Builder().setMediaId("ep1").setUri(Uri.fromFile(ep1)).build()
+            val item2 = MediaItem.Builder().setMediaId("ep2").setUri(Uri.fromFile(ep2)).build()
+            player.setMediaItems(listOf(item1), 0, 0L)
+            player.prepare()
+            player.play()
+            // 模拟异步补全下一集
+            player.addMediaItems(listOf(item2))
+            assertTrue("Expected auto-transition to appended Episode 2", transitionedToEp2.await(15, TimeUnit.SECONDS))
+            assertEquals(1, player.currentMediaItemIndex)
+            assertEquals("ep2", player.currentMediaItem?.mediaId)
+            assertFalse(player.hasNextMediaItem())
+        } finally {
+            player.release()
+        }
     }
 }

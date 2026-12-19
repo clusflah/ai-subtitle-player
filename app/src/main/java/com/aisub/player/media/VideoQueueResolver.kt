@@ -3,6 +3,7 @@ package com.aisub.player.media
 import android.content.Context
 import android.net.Uri
 import com.aisub.player.manga.NaturalOrder
+import com.aisub.player.meta.NameParser
 import com.aisub.player.remote.OpenListClient
 import com.aisub.player.remote.RemoteClient
 import com.aisub.player.remote.RemoteItem
@@ -241,6 +242,11 @@ object VideoQueueResolver {
                 currentItem = runCatching { browser.item(hubHit.ratingKey) }.getOrNull() ?: hubHit
             }
         }
+        if (currentItem == null) {
+            // 若该旧历史记录已不在媒体服务器首页「继续观看」中（例如同剧集已看到后面集数），按剧名搜索匹配所属剧集与季
+            val searchResolved = resolveMediaServerEpisodeBySearch(browser, start)
+            if (searchResolved != null) return searchResolved
+        }
         val ep = currentItem ?: return null
         if (ep.type != "episode") return null
 
@@ -248,6 +254,61 @@ object VideoQueueResolver {
         if (episodes.size <= 1) return null
         val idx = episodes.indexOfFirst { it.playUrl == start.uri || it.ratingKey == ep.ratingKey }
         if (idx < 0) return null
+        val entries = episodes.mapIndexed { i, item ->
+            if (i == idx) start
+            else MediaEntry(
+                uri = item.playUrl!!,
+                title = item.fileName ?: item.title,
+                isVideo = item.type != "track",
+                durationMs = item.durationMs,
+                sizeBytes = item.sizeBytes,
+            )
+        }
+        return ResolvedQueue(entries, idx)
+    }
+
+    private suspend fun resolveMediaServerEpisodeBySearch(
+        browser: MediaBrowser,
+        start: MediaEntry,
+    ): ResolvedQueue? {
+        val parsed = NameParser.parse(start.title)
+        val query = parsed.title.ifBlank { start.displayTitle.substringBefore(" - ").trim() }
+        if (query.isBlank()) return null
+        val hits = runCatching { browser.search(query) }.getOrDefault(emptyList())
+        if (hits.isEmpty()) return null
+
+        val directEp = hits.firstOrNull { it.type == "episode" && it.playUrl == start.uri }
+        if (directEp != null) {
+            val fullEp = runCatching { browser.item(directEp.ratingKey) }.getOrNull() ?: directEp
+            val eps = fetchSeasonEpisodes(browser, fullEp)
+            val idx = eps.indexOfFirst { it.playUrl == start.uri || it.ratingKey == fullEp.ratingKey }
+            if (idx >= 0 && eps.size > 1) return serverItemsToQueue(eps, idx, start)
+        }
+
+        val shows = hits.filter { it.type == "show" }.take(3)
+        for (show in shows) {
+            val seasons = runCatching { browser.children(show.ratingKey) }.getOrDefault(emptyList())
+            val directShowEps = seasons.filter { it.playUrl != null }
+            val directIdx = directShowEps.indexOfFirst { it.playUrl == start.uri }
+            if (directIdx >= 0 && directShowEps.size > 1) {
+                return serverItemsToQueue(directShowEps, directIdx, start)
+            }
+            val orderedSeasons = seasons.filter { it.type == "season" }.sortedByDescending { s ->
+                if (parsed.season != null && s.index == parsed.season) 1 else 0
+            }.take(4)
+            for (season in orderedSeasons) {
+                val eps = runCatching { browser.children(season.ratingKey) }.getOrDefault(emptyList())
+                    .filter { it.playUrl != null }
+                val idx = eps.indexOfFirst { it.playUrl == start.uri }
+                if (idx >= 0 && eps.size > 1) {
+                    return serverItemsToQueue(eps, idx, start)
+                }
+            }
+        }
+        return null
+    }
+
+    private fun serverItemsToQueue(episodes: List<ServerItem>, idx: Int, start: MediaEntry): ResolvedQueue {
         val entries = episodes.mapIndexed { i, item ->
             if (i == idx) start
             else MediaEntry(

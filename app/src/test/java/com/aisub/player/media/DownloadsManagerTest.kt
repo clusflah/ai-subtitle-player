@@ -13,17 +13,15 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
-import java.io.BufferedReader
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import okio.Buffer
 import java.io.File
-import java.io.InputStreamReader
-import java.io.OutputStream
-import java.net.InetAddress
-import java.net.ServerSocket
 import java.nio.file.Files
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -33,8 +31,7 @@ class DownloadsManagerTest {
     private lateinit var tempDir: File
     private lateinit var prefs: InMemoryPrefs
     private lateinit var context: Context
-    private var serverSocket: ServerSocket? = null
-    private var serverPool: ExecutorService? = null
+    private var mockServer: MockWebServer? = null
 
     @Before
     fun setUp() {
@@ -50,7 +47,7 @@ class DownloadsManagerTest {
         Downloads.storageDirOverride = File(tempDir, "saved").apply { mkdirs() }
         Downloads.prefsOverride = prefs
         Downloads.disableNotificationsForTest = true
-        Downloads.httpClientOverride = OkHttpClient.Builder().build()
+        Downloads.httpClientOverride = OkHttpClient.Builder().proxy(java.net.Proxy.NO_PROXY).build()
         Downloads.urlResolverOverride = { url -> url to emptyMap() }
         Downloads.init(context)
     }
@@ -58,40 +55,19 @@ class DownloadsManagerTest {
     @After
     fun tearDown() {
         Downloads.resetForTest()
-        runCatching { serverSocket?.close() }
-        serverSocket = null
-        runCatching { serverPool?.shutdownNow() }
-        serverPool = null
+        runCatching { mockServer?.shutdown() }
+        mockServer = null
         runCatching { tempDir.deleteRecursively() }
     }
 
-    private fun startServer(handler: (headers: Map<String, String>, out: OutputStream) -> Unit): String {
-        val ss = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
-        val pool = Executors.newCachedThreadPool()
-        serverSocket = ss
-        serverPool = pool
-        pool.submit {
-            while (!ss.isClosed) {
-                val sock = runCatching { ss.accept() }.getOrNull() ?: break
-                pool.submit {
-                    sock.use { s ->
-                        val reader = BufferedReader(InputStreamReader(s.getInputStream()))
-                        reader.readLine() ?: return@use
-                        val headers = LinkedHashMap<String, String>()
-                        while (true) {
-                            val line = reader.readLine() ?: break
-                            if (line.isEmpty()) break
-                            val idx = line.indexOf(':')
-                            if (idx > 0) {
-                                headers[line.substring(0, idx).trim().lowercase()] = line.substring(idx + 1).trim()
-                            }
-                        }
-                        runCatching { handler(headers, s.getOutputStream()) }
-                    }
-                }
-            }
+    private fun startServer(dispatch: (RecordedRequest) -> MockResponse): String {
+        val srv = MockWebServer()
+        srv.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = dispatch(request)
         }
-        return "http://127.0.0.1:${ss.localPort}"
+        srv.start(java.net.InetAddress.getByName("127.0.0.1"), 0)
+        mockServer = srv
+        return "http://127.0.0.1:${srv.port}"
     }
 
     private fun waitFor(timeoutMs: Long = 8_000L, predicate: () -> Boolean) {
@@ -106,11 +82,8 @@ class DownloadsManagerTest {
     @Test
     fun enqueueCompletesAndSavesFile() = runBlocking {
         val payload = ByteArray(128 * 1024) { (it % 251).toByte() }
-        val base = startServer { _, out ->
-            val hdr = "HTTP/1.1 200 OK\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n"
-            out.write(hdr.toByteArray())
-            out.write(payload)
-            out.flush()
+        val base = startServer {
+            MockResponse().setResponseCode(200).setBody(Buffer().write(payload))
         }
 
         val added = Downloads.enqueue(
@@ -126,7 +99,7 @@ class DownloadsManagerTest {
         assertNotNull(task.localPath)
         val saved = File(task.localPath!!)
         assertTrue(saved.exists())
-        assertTrue(saved.parentFile.absolutePath.endsWith("Voxtitle${File.separator}剧集"))
+        assertTrue(saved.parentFile!!.absolutePath.endsWith("Voxtitle${File.separator}剧集"))
         assertArrayEquals(payload, saved.readBytes())
     }
 
@@ -134,34 +107,28 @@ class DownloadsManagerTest {
     fun pauseAndResumeUsesHttpRange206() = runBlocking {
         val payload = ByteArray(256 * 1024) { ((it * 7 + 3) % 256).toByte() }
         val firstChunkSent = CountDownLatch(1)
-        val allowFinishFirst = CountDownLatch(1)
         val observedRange = AtomicReference<String?>(null)
         val reqCount = AtomicInteger(0)
 
-        val base = startServer { headers, out ->
+        val base = startServer { req ->
             val n = reqCount.incrementAndGet()
-            val range = headers["range"]
+            val range = req.getHeader("Range")
             if (n == 1) {
-                val hdr = "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n"
-                out.write(hdr.toByteArray())
-                out.write(payload, 0, 64 * 1024)
-                out.flush()
                 firstChunkSent.countDown()
-                allowFinishFirst.await(5, TimeUnit.SECONDS)
-                runCatching {
-                    out.write(payload, 64 * 1024, payload.size - 64 * 1024)
-                    out.flush()
-                }
+                // 限速发送，给客户端留出稳定写入 >=32KB 并触发暂停的时间窗口
+                MockResponse()
+                    .setResponseCode(200)
+                    .addHeader("Accept-Ranges", "bytes")
+                    .setBody(Buffer().write(payload))
+                    .throttleBody(64 * 1024L, 400, TimeUnit.MILLISECONDS)
             } else {
                 observedRange.set(range)
                 val start = range?.removePrefix("bytes=")?.substringBefore('-')?.toIntOrNull() ?: 0
                 val rem = payload.size - start
-                val hdr = "HTTP/1.1 206 Partial Content\r\n" +
-                    "Content-Range: bytes $start-${payload.size - 1}/${payload.size}\r\n" +
-                    "Content-Length: $rem\r\nConnection: close\r\n\r\n"
-                out.write(hdr.toByteArray())
-                out.write(payload, start, rem)
-                out.flush()
+                MockResponse()
+                    .setResponseCode(206)
+                    .addHeader("Content-Range", "bytes $start-${payload.size - 1}/${payload.size}")
+                    .setBody(Buffer().write(payload, start, rem))
             }
         }
 
@@ -177,7 +144,6 @@ class DownloadsManagerTest {
 
         val id = Downloads.tasks.value.single().id
         Downloads.pause(id)
-        allowFinishFirst.countDown()
 
         waitFor { Downloads.tasks.value.single().status == DownloadStatus.PAUSED }
         val paused = Downloads.tasks.value.single()
@@ -198,15 +164,11 @@ class DownloadsManagerTest {
     fun failedTaskCanRetryAndSucceed() = runBlocking {
         val payload = "hello-voxtitle-retry-test".repeat(200).toByteArray()
         val attempts = AtomicInteger(0)
-        val base = startServer { _, out ->
+        val base = startServer {
             if (attempts.incrementAndGet() == 1) {
-                out.write("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
-                out.flush()
+                MockResponse().setResponseCode(500)
             } else {
-                val hdr = "HTTP/1.1 200 OK\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n"
-                out.write(hdr.toByteArray())
-                out.write(payload)
-                out.flush()
+                MockResponse().setResponseCode(200).setBody(Buffer().write(payload))
             }
         }
 
@@ -226,11 +188,8 @@ class DownloadsManagerTest {
     @Test
     fun deleteRecordWithAndWithoutLocalFile() = runBlocking {
         val payload = "delete-test-payload".toByteArray()
-        val base = startServer { _, out ->
-            val hdr = "HTTP/1.1 200 OK\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n"
-            out.write(hdr.toByteArray())
-            out.write(payload)
-            out.flush()
+        val base = startServer {
+            MockResponse().setResponseCode(200).setBody(Buffer().write(payload))
         }
 
         Downloads.enqueue(

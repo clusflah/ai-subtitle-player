@@ -456,6 +456,10 @@ object DesktopPlayerEngine {
     @Volatile
     internal var vulkanVideoDecodeCodecs: Set<String> = emptySet()
 
+    /** 记录 Vulkan 零拷贝硬解失败过的媒体 URI，同一片源后续拖动进度条直接走 D3D11VA + libplacebo 避免重复试错耗时 */
+    internal val vulkanHwdecFailedUris: MutableSet<String> =
+        java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap())
+
     private val vulkanProbeStarted = AtomicBoolean(false)
     private val vulkanProbeLock = Any()
 
@@ -3659,8 +3663,10 @@ class DesktopExoPlayer(
             val height = (((srcHeight * scale).roundToInt() / 2) * 2).coerceAtLeast(2)
 
             val wantHwdec = IS_WINDOWS_HOST && (hwdecPreference != false)
+            val vkCacheKey = rawUriStr.ifBlank { effectiveUrl }
             val wantVulkanHwdec = wantHwdec &&
                 initialFilterMode == 1 &&
+                vkCacheKey !in DesktopPlayerEngine.vulkanHwdecFailedUris &&
                 DesktopPlayerEngine.supportsVulkanVideoDecode(probed?.videoFormat?.sampleMimeType, titleHintForFallback.ifBlank { rawUriStr })
             val wantD3d11Hwdec = wantHwdec && !wantVulkanHwdec
             val hwLabel = when {
@@ -4128,6 +4134,10 @@ class DesktopExoPlayer(
                 }
                 // 0) 若 Vulkan Video 硬解初始化失败，先回退至 D3D11VA 硬解 + Vulkan libplacebo
                 if (useVulkanHwdec) {
+                    val failKey = currentMediaItem?.localConfiguration?.uri?.toString()?.takeIf { it.isNotBlank() } ?: url
+                    if (DesktopPlayerEngine.vulkanHwdecFailedUris.size < 256) {
+                        DesktopPlayerEngine.vulkanHwdecFailedUris += failKey
+                    }
                     val fallbackD3d11 = IS_WINDOWS_HOST && (hwdecPreference != false)
                     Log.w(TAG, "Vulkan 零拷贝硬解未输出帧，自动回退至 ${if (fallbackD3d11) "D3D11VA 硬解" else "软解"} + libplacebo 管线")
                     activePipelineDescription = activePipelineDescription.replace(
