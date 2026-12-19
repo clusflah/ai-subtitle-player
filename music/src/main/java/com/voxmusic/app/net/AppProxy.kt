@@ -173,9 +173,10 @@ object AppProxy {
             .proxyAuthenticator(proxyAuthenticator())
             .hostnameVerifier(LanTlsSupport.hostnameVerifier())
         lanSslPair()?.let { (sf, tm) ->
+            val defaultSf = SSLContext.getDefault().socketFactory
             val routedSf = if (compatSslPair != null) sf else runCatching {
-                LanTlsSupport.routingSocketFactory(SSLContext.getDefault().socketFactory, sf)
-            }.getOrDefault(sf)
+                LanTlsSupport.routingSocketFactory(defaultSf, sf)
+            }.getOrDefault(defaultSf)
             b.sslSocketFactory(routedSf, tm)
         }
         return b

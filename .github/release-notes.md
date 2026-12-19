@@ -1,4 +1,10 @@
-## 本版更新（2.10.53）
+## 本版更新（2.10.54）
+
+- **安全加固：网络 TLS 证书校验与在线字幕压缩包解压防护（Android / TV / Windows）**：
+  - 加固网络层 TLS 证书回退策略：当系统根证书库初始化异常时回退至 JVM 标准 `SSLContext.getDefault()`，避免将局域网私有设备宽松信任策略误作公网 HTTPS 兜底；
+  - 为在线字幕 ZIP 压缩包流式解压补齐单条目（16 MB）、总解压体积（48 MB）与条目数量（128 项）上限门禁，防范异常超大压缩包（Zip Bomb）耗尽内存。
+
+## 2.10.53 更新
 
 - **修复流媒体歌曲播放数秒后自动跳转下一首、无法完整播放的问题（Android / TV）**：
   - 为流媒体播放快照增加底层曲目身份校验标记（`trackIdentityVerified`）：当 Spotify 官方客户端联动（`SpotifyAppRemote`）已核验当前正在播放目标 `spotify:track:...` URI 或原生直连引擎播放单曲时，不再因客户端动态刷新本地化/跨语种歌名（如 `Anemone - Lament Collection Ver.` 刷新为 `Anemone - Lament Collection English Ver.`）误判为底层私自连播而提前切歌；

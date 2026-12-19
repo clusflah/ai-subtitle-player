@@ -313,14 +313,34 @@ class OnlineSubtitles(
 
         private const val CHUNK = 65536
 
+        private const val MAX_SUBTITLE_ENTRY_BYTES = 16 * 1024 * 1024
+        private const val MAX_SUBTITLE_ZIP_TOTAL_BYTES = 48 * 1024 * 1024
+
         /** 下载或导入的字节流可能是压缩包（zip）或各种编码的字幕文本。 */
         fun decodeSubtitleBytes(bytes: ByteArray, name: String): String {
             if (bytes.size > 4 && bytes[0] == 'P'.code.toByte() && bytes[1] == 'K'.code.toByte()) {
                 ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
-                    val entries = generateSequence { zip.nextEntry }
-                        .filter { !it.isDirectory && SUB_EXT.containsMatchIn(it.name) }
-                        .map { it.name to zip.readBytes() }
-                        .toList()
+                    val entries = ArrayList<Pair<String, ByteArray>>()
+                    var totalBytes = 0
+                    val buf = ByteArray(16 * 1024)
+                    while (true) {
+                        val entry = zip.nextEntry ?: break
+                        if (entry.isDirectory || !SUB_EXT.containsMatchIn(entry.name)) continue
+                        val bos = java.io.ByteArrayOutputStream()
+                        var entryBytes = 0
+                        while (true) {
+                            val r = zip.read(buf)
+                            if (r < 0) break
+                            entryBytes += r
+                            totalBytes += r
+                            if (entryBytes > MAX_SUBTITLE_ENTRY_BYTES || totalBytes > MAX_SUBTITLE_ZIP_TOTAL_BYTES) {
+                                throw IllegalStateException("字幕压缩包解压体积异常（疑似损坏或超大压缩包）")
+                            }
+                            bos.write(buf, 0, r)
+                        }
+                        entries += entry.name to bos.toByteArray()
+                        if (entries.size >= 128) break
+                    }
                     val best = entries.maxByOrNull { scoreName(it.first) } ?: throw IllegalStateException("压缩包里没有字幕文件")
                     return decodeText(best.second)
                 }
