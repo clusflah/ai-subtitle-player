@@ -1006,7 +1006,37 @@ class DesktopExoPlayer(
     private fun computeLiveWindowStartMs(session: DesktopLiveRelay.RelaySession): Long =
         (session.oldestTimelineMs - 1_500L).coerceAtLeast(0L)
 
+    private class FfmpegPlaybackSession(
+        val gen: Int,
+        val startPosMs: Long,
+    ) {
+        val firstVideoFrameRendered = AtomicBoolean(false)
+        val audioClockReady = AtomicBoolean(false)
+
+        @Volatile
+        var audioPosMs: Long = startPosMs
+
+        @Volatile
+        var audioAnchorNano: Long = System.nanoTime()
+
+        fun currentAudioClockMs(speed: Float, playWhenReady: Boolean): Long {
+            val base = audioPosMs
+            if (!playWhenReady || !audioClockReady.get()) return base.coerceAtLeast(0L)
+            val spd = speed.coerceIn(0.25f, 4.0f)
+            val elapsedMs = ((System.nanoTime() - audioAnchorNano) / 1_000_000L).coerceIn(0L, 45L)
+            val latencyComp = (FFMPEG_SPEAKER_LATENCY_MS * spd).roundToLong()
+            return (base + (elapsedMs * spd).toLong() - latencyComp).coerceAtLeast(0L)
+        }
+    }
+
+    @Volatile
+    private var activeFfmpegSession: FfmpegPlaybackSession? = null
+
     private fun currentFfmpegAudioClockMs(): Long {
+        val s = activeFfmpegSession
+        if (s != null && s.gen == mediaGeneration.get() && ffmpegRunning.get()) {
+            return s.currentAudioClockMs(playbackParameters.speed, playWhenReady)
+        }
         val base = positionMsInternal
         if (!playWhenReady || !ffmpegAudioClockReady) return base.coerceAtLeast(0L)
         val spd = playbackParameters.speed.coerceIn(0.25f, 4.0f)
@@ -1107,7 +1137,7 @@ class DesktopExoPlayer(
             val prevSpeed = field.speed
             field = value
             val speed = value.speed.coerceIn(0.25f, 4.0f)
-            if (ffmpegRunning.get()) {
+            if (ffmpegRunning.get() || usingFfmpegPipeline) {
                 if (kotlin.math.abs(speed - prevSpeed) > 0.01f &&
                     playbackState != Player.STATE_IDLE &&
                     playbackState != Player.STATE_ENDED &&
@@ -1115,7 +1145,7 @@ class DesktopExoPlayer(
                 ) {
                     watchdogPool.schedule({
                         ffmpegSpeedScheduled.set(false)
-                        if (ffmpegRunning.get() && playbackState != Player.STATE_IDLE) {
+                        if ((ffmpegRunning.get() || usingFfmpegPipeline) && playbackState != Player.STATE_IDLE) {
                             val resumePos = if (isCurrentMediaItemLive) 0L else currentPosition.coerceAtLeast(0L)
                             val nextGen = mediaGeneration.incrementAndGet()
                             currentMediaItem?.let { startCurrentItemAsync(nextGen, it, resumePos) }
@@ -1506,8 +1536,34 @@ class DesktopExoPlayer(
         playlist.add(mediaItem)
     }
 
+    override fun addMediaItem(index: Int, mediaItem: MediaItem) {
+        addMediaItems(index, listOf(mediaItem))
+    }
+
     override fun addMediaItems(mediaItems: List<MediaItem>) {
         playlist.addAll(mediaItems)
+    }
+
+    override fun addMediaItems(index: Int, mediaItems: List<MediaItem>) {
+        if (mediaItems.isEmpty()) return
+        val insertAt = index.coerceIn(0, playlist.size)
+        val wasEmpty = playlist.isEmpty()
+        playlist.addAll(insertAt, mediaItems)
+        if (!wasEmpty && insertAt <= currentMediaItemIndex) {
+            currentMediaItemIndex += mediaItems.size
+        }
+    }
+
+    override fun removeMediaItem(index: Int) {
+        if (index !in playlist.indices) return
+        playlist.removeAt(index)
+        if (playlist.isEmpty()) {
+            currentMediaItemIndex = 0
+        } else if (index < currentMediaItemIndex) {
+            currentMediaItemIndex = (currentMediaItemIndex - 1).coerceAtLeast(0)
+        } else if (currentMediaItemIndex >= playlist.size) {
+            currentMediaItemIndex = playlist.lastIndex
+        }
     }
 
     override fun replaceMediaItem(index: Int, mediaItem: MediaItem) {
@@ -1656,18 +1712,20 @@ class DesktopExoPlayer(
         }
 
         val targetPos = if (positionMs == C.TIME_UNSET) 0L else positionMs.coerceAtLeast(0L)
-        positionMsInternal = targetPos
-        positionAnchorNano = System.nanoTime()
-        lastReportedMonotonicMs = -1L
-        val gen = mediaGeneration.get()
 
         wavClip?.let { c ->
+            positionMsInternal = targetPos
+            positionAnchorNano = System.nanoTime()
+            lastReportedMonotonicMs = -1L
             runCatching { c.microsecondPosition = targetPos * 1000L }
             return
         }
         if (playbackState == Player.STATE_ENDED ||
             (!itemStartInFlight && !ffmpegRunning.get() && !usingFfmpegPipeline && !vlcHasActiveMedia && pendingVlcStart == null && playbackState != Player.STATE_IDLE)
         ) {
+            positionMsInternal = targetPos
+            positionAnchorNano = System.nanoTime()
+            lastReportedMonotonicMs = -1L
             if (playbackState != Player.STATE_IDLE && currentMediaItem != null) {
                 val nextGen = mediaGeneration.incrementAndGet()
                 playbackState = Player.STATE_BUFFERING
@@ -1676,6 +1734,16 @@ class DesktopExoPlayer(
             return
         }
         if (ffmpegRunning.get() || usingFfmpegPipeline) {
+            // 立即递增代数并停止旧 FFmpeg 音视频输出，防止旧渲染线程看到跳转后的新时钟而将环形缓冲剩余帧瞬间倍速刷出，
+            // 也防止旧线程在跳转切换窗口内污染新代数的 renderedFirstFrame / 音频时钟门控
+            mediaGeneration.incrementAndGet()
+            activeFfmpegSession = null
+            ffmpegAudioClockReady = false
+            renderedFirstFrame.set(false)
+            stopFfmpegProcessesImmediate()
+            positionMsInternal = targetPos
+            positionAnchorNano = System.nanoTime()
+            lastReportedMonotonicMs = -1L
             pendingFfmpegSeekTargetMs = targetPos
             if (playbackState == Player.STATE_READY) {
                 playbackState = Player.STATE_BUFFERING
@@ -1693,6 +1761,11 @@ class DesktopExoPlayer(
             }
             return
         }
+        vlcActivelyPlaying = false
+        positionMsInternal = targetPos
+        positionAnchorNano = System.nanoTime()
+        lastReportedMonotonicMs = -1L
+        val gen = mediaGeneration.get()
         // 合并连续拖动进度条时的多次跳转请求，不在 UI 线程调 JNI
         pendingSeekTargetMs = targetPos
         if (seekTaskScheduled.compareAndSet(false, true)) {
@@ -3909,6 +3982,10 @@ class DesktopExoPlayer(
             val afStr = buildFfmpegAudioFilter(curSpeed)
             val hasLiveAudio = AtomicBoolean(true)
             val audioDoneLatch = CountDownLatch(1)
+            val session = FfmpegPlaybackSession(gen, startPosMs)
+            if (gen == mediaGeneration.get() && ffmpegRunning.get()) {
+                activeFfmpegSession = session
+            }
             val vfStr = buildColorMappedVfFilter(
                 width = width,
                 height = height,
@@ -3990,12 +4067,16 @@ class DesktopExoPlayer(
                                     waitForFirstVideoFrame = true,
                                     playbackSpeed = curSpeed,
                                     preOpenedLine = handedLine,
+                                    session = session,
                                 )
                             }
                         }
                     } catch (_: Exception) {
                         hasLiveAudio.set(false)
-                        ffmpegAudioClockReady = false
+                        session.audioClockReady.set(false)
+                        if (activeFfmpegSession === session) {
+                            ffmpegAudioClockReady = false
+                        }
                     } finally {
                         runCatching { preOpenedLine?.close() }
                         runCatching { audioServer.close() }
@@ -4013,8 +4094,9 @@ class DesktopExoPlayer(
                     height = height,
                     startPosMs = startPosMs,
                     safeFps = safeFps,
-                    useAudioClock = { hasLiveAudio.get() && ffmpegAudioClockReady },
+                    useAudioClock = { hasLiveAudio.get() && session.audioClockReady.get() },
                     expectAudio = { hasLiveAudio.get() },
+                    session = session,
                 )
                 proc.destroy()
                 audioDoneLatch.await(2, TimeUnit.SECONDS)
@@ -4142,6 +4224,7 @@ class DesktopExoPlayer(
         safeFps: Double,
         useAudioClock: () -> Boolean,
         expectAudio: () -> Boolean = { false },
+        session: FfmpegPlaybackSession? = null,
     ): Long {
         if (filterModeHintForVulkanMark(activePipelineDescription)) {
             DesktopPlayerEngine.vulkanPlaceboSupported = true
@@ -4240,7 +4323,7 @@ class DesktopExoPlayer(
 
                 val audioActive = useAudioClock()
                 val refClockMs = if (audioActive) {
-                    currentFfmpegAudioClockMs()
+                    session?.currentAudioClockMs(playbackParameters.speed, playWhenReady) ?: currentFfmpegAudioClockMs()
                 } else if (firstFramePresented) {
                     startPosMs + ((System.currentTimeMillis() - wallClockAnchorMs) * playbackParameters.speed).toLong()
                 } else {
@@ -4252,7 +4335,7 @@ class DesktopExoPlayer(
                 if (!dropFrame) {
                     val aheadMs = framePtsMs - refClockMs
                     if (firstFramePresented && aheadMs > 3L) {
-                        val maxWaitMs = aheadMs.coerceAtMost(65L)
+                        val maxWaitMs = aheadMs.coerceAtMost(250L)
                         val waitDeadline = System.currentTimeMillis() + maxWaitMs
                         var waitLeft = maxWaitMs
                         while (waitLeft > 2L && playWhenReady && ffmpegRunning.get() && gen == mediaGeneration.get()) {
@@ -4261,13 +4344,14 @@ class DesktopExoPlayer(
                             val step = minOf(waitLeft - 1L, waitDeadline - nowMs, 12L).coerceAtLeast(1L)
                             Thread.sleep(step)
                             val nowRef = if (useAudioClock()) {
-                                currentFfmpegAudioClockMs()
+                                session?.currentAudioClockMs(playbackParameters.speed, playWhenReady) ?: currentFfmpegAudioClockMs()
                             } else {
                                 startPosMs + ((System.currentTimeMillis() - wallClockAnchorMs) * playbackParameters.speed).toLong()
                             }
                             waitLeft = minOf(framePtsMs - nowRef, waitDeadline - System.currentTimeMillis())
                         }
                     }
+                    if (!ffmpegRunning.get() || gen != mediaGeneration.get()) break
                     if (DesktopPlayerEngine.activePlayer === this@DesktopExoPlayer) {
                         DesktopPlayerEngine.submitFrameBgraBytes(width, height, ringBuffers[slotIdx])
                         updateFfmpegRenderedSubtitle(framePtsMs)
@@ -4276,7 +4360,8 @@ class DesktopExoPlayer(
                     consecutiveDropped = 0
                     if (!firstFramePresented) {
                         firstFramePresented = true
-                        if (renderedFirstFrame.compareAndSet(false, true)) {
+                        session?.firstVideoFrameRendered?.set(true)
+                        if (gen == mediaGeneration.get() && ffmpegRunning.get() && renderedFirstFrame.compareAndSet(false, true)) {
                             playbackState = Player.STATE_READY
                             val cost = if (prepareStartRealtimeMs > 0L) System.currentTimeMillis() - prepareStartRealtimeMs else 0L
                             Log.i(TAG, "FFmpeg 首帧已渲染 (${width}x${height}), 耗时=${cost}ms")
@@ -4290,13 +4375,13 @@ class DesktopExoPlayer(
                             Thread.sleep(4L)
                         }
                         wallClockAnchorMs = System.currentTimeMillis()
-                    } else if (renderedFirstFrame.compareAndSet(false, true)) {
+                    } else if (gen == mediaGeneration.get() && ffmpegRunning.get() && renderedFirstFrame.compareAndSet(false, true)) {
                         playbackState = Player.STATE_READY
                         val cost = if (prepareStartRealtimeMs > 0L) System.currentTimeMillis() - prepareStartRealtimeMs else 0L
                         Log.i(TAG, "FFmpeg 首帧已渲染 (${width}x${height}), 耗时=${cost}ms")
                         notifyMain { listeners.forEach { it.onRenderedFirstFrame() } }
                     }
-                    if (!audioActive) {
+                    if (!audioActive && gen == mediaGeneration.get() && ffmpegRunning.get()) {
                         positionMsInternal = framePtsMs
                         positionAnchorNano = System.nanoTime()
                     }
@@ -4340,6 +4425,7 @@ class DesktopExoPlayer(
         waitForFirstVideoFrame: Boolean = false,
         playbackSpeed: Float = 1.0f,
         preOpenedLine: SourceDataLine? = null,
+        session: FfmpegPlaybackSession? = null,
     ): Long {
         val format = AudioFormat(48000f, 16, 2, true, false)
         val line = preOpenedLine ?: runCatching {
@@ -4362,6 +4448,7 @@ class DesktopExoPlayer(
         var skipRemainingBytes = 0L
         var lateAudioChecked = false
         val speedFactor = playbackSpeed.coerceIn(0.25f, 4.0f).toDouble()
+        val isFirstVideoReady: () -> Boolean = { session?.firstVideoFrameRendered?.get() ?: renderedFirstFrame.get() }
         try {
             while (ffmpegRunning.get() && gen == mediaGeneration.get()) {
                 if (!playWhenReady) {
@@ -4375,22 +4462,33 @@ class DesktopExoPlayer(
                 if (!audioGateReleased && prebufferedChunks >= 2) {
                     var waitedMs = 0L
                     while (ffmpegRunning.get() && gen == mediaGeneration.get() && playWhenReady &&
-                        !renderedFirstFrame.get() && waitedMs < 12_000L
+                        !isFirstVideoReady() && waitedMs < 12_000L
                     ) {
                         Thread.sleep(5L)
                         waitedMs += 5L
                     }
+                    if (!ffmpegRunning.get() || gen != mediaGeneration.get()) break
                     audioGateReleased = true
                     if (!lineStarted && playWhenReady) {
-                        positionMsInternal = audioBasePosMs
-                        positionAnchorNano = System.nanoTime()
+                        val nowNano = System.nanoTime()
+                        session?.audioPosMs = audioBasePosMs
+                        session?.audioAnchorNano = nowNano
+                        session?.audioClockReady?.set(true)
+                        if (gen == mediaGeneration.get() && ffmpegRunning.get()) {
+                            positionMsInternal = audioBasePosMs
+                            positionAnchorNano = nowNano
+                            ffmpegAudioClockReady = true
+                        }
                         runCatching { line?.start() }
                         lineStarted = true
-                        ffmpegAudioClockReady = true
                     }
                 }
                 if (audioGateReleased && !lineStarted) {
-                    positionAnchorNano = System.nanoTime()
+                    val nowNano = System.nanoTime()
+                    session?.audioAnchorNano = nowNano
+                    if (gen == mediaGeneration.get() && ffmpegRunning.get()) {
+                        positionAnchorNano = nowNano
+                    }
                     runCatching { line?.start() }
                     lineStarted = true
                 }
@@ -4403,7 +4501,7 @@ class DesktopExoPlayer(
                 if (aligned > 0) {
                     if (!lateAudioChecked) {
                         lateAudioChecked = true
-                        if (waitForFirstVideoFrame && renderedFirstFrame.get()) {
+                        if (waitForFirstVideoFrame && isFirstVideoReady()) {
                             val videoLeadMs = lastPresentedVideoPtsMs - startPosMs
                             if (videoLeadMs > 60L) {
                                 audioBasePosMs = lastPresentedVideoPtsMs
@@ -4439,10 +4537,14 @@ class DesktopExoPlayer(
                             if (line != null) {
                                 line.write(buf, writeOffset, writeLen)
                             }
-                            if (renderedFirstFrame.get()) {
+                            if (isFirstVideoReady() && ffmpegRunning.get() && gen == mediaGeneration.get()) {
                                 audioGateReleased = true
+                                val nowNano = System.nanoTime()
+                                session?.audioPosMs = audioBasePosMs
+                                session?.audioAnchorNano = nowNano
+                                session?.audioClockReady?.set(true)
                                 positionMsInternal = audioBasePosMs
-                                positionAnchorNano = System.nanoTime()
+                                positionAnchorNano = nowNano
                                 if (!lineStarted) {
                                     runCatching { line?.start() }
                                     lineStarted = true
@@ -4456,12 +4558,17 @@ class DesktopExoPlayer(
                             Thread.sleep(pcmMs)
                         }
                         bytesPlayed += writeLen
-                        if (audioGateReleased) {
+                        if (audioGateReleased && ffmpegRunning.get() && gen == mediaGeneration.get()) {
                             val playedFrames = line?.longFramePosition ?: (bytesPlayed / 4L)
                             val sampleRateLong = format.sampleRate.toDouble().coerceAtLeast(8_000.0)
                             val actualPlayedMs = ((playedFrames.coerceAtLeast(0L) * 1000.0 / sampleRateLong) * speedFactor).roundToLong()
-                            positionMsInternal = audioBasePosMs + actualPlayedMs
-                            positionAnchorNano = System.nanoTime()
+                            val curAudioMs = audioBasePosMs + actualPlayedMs
+                            val nowNano = System.nanoTime()
+                            session?.audioPosMs = curAudioMs
+                            session?.audioAnchorNano = nowNano
+                            session?.audioClockReady?.set(true)
+                            positionMsInternal = curAudioMs
+                            positionAnchorNano = nowNano
                             ffmpegAudioClockReady = true
                             if (markReadyWithoutVideo && playbackState == Player.STATE_BUFFERING) {
                                 playbackState = Player.STATE_READY
@@ -4474,7 +4581,7 @@ class DesktopExoPlayer(
                 }
                 carry = nextCarry
             }
-            if (!audioGateReleased && bytesPlayed > 0L) {
+            if (!audioGateReleased && bytesPlayed > 0L && ffmpegRunning.get() && gen == mediaGeneration.get()) {
                 runCatching { line?.start() }
             }
             if (ffmpegRunning.get() && gen == mediaGeneration.get()) {
@@ -4483,6 +4590,10 @@ class DesktopExoPlayer(
                 runCatching { line?.flush() }
             }
         } finally {
+            session?.audioClockReady?.set(false)
+            if (activeFfmpegSession === session) {
+                ffmpegAudioClockReady = false
+            }
             runCatching { line?.close() }
             if (ffmpegAudioLine === line) ffmpegAudioLine = null
         }
@@ -4716,14 +4827,10 @@ class DesktopExoPlayer(
         }
     }
 
-    private fun stopInternalAsync() {
-        pendingVlcStart = null
-        vlcActivelyPlaying = false
+    private fun stopFfmpegProcessesImmediate() {
         ffmpegRunning.set(false)
-        vlcStatsFuture?.cancel(false)
-        vlcStatsFuture = null
-        // 立刻在调用线程静默音频输出并强杀正在跑的 4K/杜比 FFmpeg 子进程，
-        // 避免 vlcExecutor 正阻塞在 ffprobe/网络打开时旧解码器滞留后台继续播声音和吃满 CPU/GPU
+        activeFfmpegSession = null
+        ffmpegAudioClockReady = false
         runCatching { ffmpegAudioLine?.stop() }
         runCatching { ffmpegAudioLine?.flush() }
         runCatching { ffmpegAudioLine?.close() }
@@ -4738,6 +4845,16 @@ class DesktopExoPlayer(
         ffmpegAudioServer = null
         ffmpegSubServers.forEach { runCatching { it.close() } }
         ffmpegSubServers.clear()
+    }
+
+    private fun stopInternalAsync() {
+        pendingVlcStart = null
+        vlcActivelyPlaying = false
+        vlcStatsFuture?.cancel(false)
+        vlcStatsFuture = null
+        // 立刻在调用线程静默音频输出并强杀正在跑的 4K/杜比 FFmpeg 子进程，
+        // 避免 vlcExecutor 正阻塞在 ffprobe/网络打开时旧解码器滞留后台继续播声音和吃满 CPU/GPU
+        stopFfmpegProcessesImmediate()
         runCatching { wavClip?.stop() }
         vlcExecutor.execute {
             stopInternalOnExecutor()
@@ -4750,6 +4867,8 @@ class DesktopExoPlayer(
         vlcBufferingSinceMs = 0L
         vlcStatsFuture?.cancel(false)
         vlcStatsFuture = null
+        activeFfmpegSession = null
+        ffmpegAudioClockReady = false
         ffmpegRunning.set(false)
         runCatching { ffmpegVideoServer?.close() }
         ffmpegVideoServer = null

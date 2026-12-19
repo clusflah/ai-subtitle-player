@@ -367,20 +367,50 @@ fun ServerDetailScreen(
         val plex = lib.plex(serverId) ?: run { error = "找不到这个媒体服务器"; return@LaunchedEffect }
         try {
             val it = plex.item(ratingKey) ?: throw IllegalStateException("服务器上没有这个条目")
-            item = it
             when (it.type) {
                 "show" -> {
+                    item = it
                     seasons = plex.children(ratingKey)
                     // 默认选第一个还有没看完的季
                     season = season ?: (seasons.firstOrNull { s -> s.unwatchedLeaves > 0 && (s.index ?: 0) > 0 } ?: seasons.firstOrNull())?.ratingKey
                 }
                 "season" -> {
+                    item = it
                     seasons = it.parentRatingKey?.let { p -> plex.children(p) } ?: listOf(it)
                     season = season ?: ratingKey
                 }
-                "artist", "album" -> episodes = plex.children(ratingKey)
-                // 单集：取本季各集，播放时接着连播后面的
-                "episode" -> episodes = it.parentRatingKey?.let { p -> runCatching { plex.children(p) }.getOrNull() }
+                "artist", "album" -> {
+                    item = it
+                    episodes = plex.children(ratingKey)
+                }
+                // 单集：先拉取本季/本剧集全部剧集再展示详情，防止立刻点击「继续播放」时队列尚未就绪
+                "episode" -> {
+                    val seasonEps = it.parentRatingKey
+                        ?.let { p -> runCatching { plex.children(p) }.getOrNull() }
+                        ?.filter { e -> e.playUrl != null }
+                        .orEmpty()
+                    val resolved = if (seasonEps.size > 1) {
+                        seasonEps
+                    } else {
+                        val gpChildren = it.grandparentRatingKey
+                            ?.let { gp -> runCatching { plex.children(gp) }.getOrNull() }
+                            .orEmpty()
+                        val directEps = gpChildren.filter { e -> e.playUrl != null }
+                        if (directEps.size > 1) {
+                            directEps
+                        } else {
+                            val matchedSeason = gpChildren.firstOrNull { s ->
+                                s.ratingKey == it.parentRatingKey || (it.parentIndex != null && s.index == it.parentIndex)
+                            } ?: gpChildren.firstOrNull()
+                            matchedSeason?.let { s ->
+                                runCatching { plex.children(s.ratingKey) }.getOrNull()?.filter { e -> e.playUrl != null }
+                            }.orEmpty().ifEmpty { seasonEps }
+                        }
+                    }
+                    episodes = resolved
+                    item = it
+                }
+                else -> item = it
             }
         } catch (e: Exception) {
             error = e.message ?: e.toString()
@@ -435,7 +465,7 @@ fun ServerDetailScreen(
                         }
                     }
                 }
-                if (it.type in setOf("show", "season", "artist", "album")) {
+                if (it.type in setOf("show", "season", "artist", "album") || (it.type == "episode" && (episodes?.size ?: 0) > 1)) {
                     val list = episodes
                     if (list == null) item { Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() } }
                     else items(list, key = { e -> e.ratingKey }) { e ->

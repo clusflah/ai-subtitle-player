@@ -38,6 +38,7 @@ import com.aisub.player.media.MediaEntry
 import com.aisub.player.media.DolbyVisionHelper
 import com.aisub.player.media.MediaProxy
 import com.aisub.player.media.MpvPlayer
+import com.aisub.player.media.VideoQueueResolver
 import com.aisub.player.media.VlcPlayer
 import com.aisub.player.music.toMusicMediaEntry
 import com.aisub.player.remote.AuthRegistry
@@ -485,6 +486,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         clock = { subtitleTime() },
     )
     private var queue: List<MediaEntry> = emptyList()
+    private var queueEnrichJob: Job? = null
 
     /** 进度条缩略图、章节、片头片尾、轨道记忆、逐帧与书签 */
     val extras = PlaybackFeatures(
@@ -571,6 +573,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (playbackState == Player.STATE_READY) {
                 _state.update { it.copy(playbackError = null) }
                 _state.value.current?.takeIf { it.isLive && !usingExternalKernel }?.let { liveWorked += it.uri }
+            } else if (playbackState == Player.STATE_ENDED && usingExternalKernel) {
+                // MPV / VLC 内核单集播完后：若未在识别/翻译且队列还有下一集，自动连播下一集
+                val cur = _state.value.current
+                val busy = _state.value.transcribing || _state.value.translating
+                if (cur != null && !cur.isLive && !busy && queue.size > 1) {
+                    val idx = queue.indexOfFirst { it.uri == cur.uri }
+                    val nextIdx = when {
+                        idx >= 0 && idx + 1 < queue.size -> idx + 1
+                        player.repeatMode == Player.REPEAT_MODE_ALL -> 0
+                        else -> -1
+                    }
+                    if (nextIdx >= 0) {
+                        ServerProgress.find(cur.uri)?.let { p -> reportPlex(cur.uri, "stopped", p.durationMs, p.durationMs) }
+                        play(queue, nextIdx)
+                    }
+                }
             }
         }
     }
@@ -801,7 +819,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         m.repeatMode = repeatMode
         m.setPlaybackSpeed(speed)
         m.setMediaItem(itemOf(entry), positionMs)
-        _state.update { it.copy(playbackError = null, videoProblem = null) }
+        _state.update { it.copy(playbackError = null, videoProblem = null, queueVersion = it.queueVersion + 1) }
         _player.value = m
         val sameEntry = _state.value.current?.uri == entry.uri
         if (sameEntry) extras.onKernelSwitched(entry) else onEntryChanged(entry)
@@ -827,7 +845,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         v.setHwdecPreference(_state.value.settings.decodeMode.forceHwdecFlag)
         v.setPlaybackSpeed(speed)
         v.setMediaItem(itemOf(entry), positionMs)
-        _state.update { it.copy(playbackError = null, videoProblem = null) }
+        _state.update { it.copy(playbackError = null, videoProblem = null, queueVersion = it.queueVersion + 1) }
         _player.value = v
         val sameEntry = _state.value.current?.uri == entry.uri
         if (sameEntry) extras.onKernelSwitched(entry) else onEntryChanged(entry)
@@ -977,11 +995,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun play(entries: List<MediaEntry>, index: Int) {
         if (entries.isEmpty()) return
         savePosition()
-        val start = entries[index.coerceIn(entries.indices)]
+        queueEnrichJob?.cancel()
+        val rawIndex = index.coerceIn(entries.indices)
+        val rawStart = entries[rawIndex]
+        val resolved = if (entries.size == 1 && rawStart.isVideo && !rawStart.isLive) {
+            VideoQueueResolver.resolveSync(getApplication(), library, rawStart)
+        } else {
+            null
+        }
+        val effectiveEntries = resolved?.entries ?: entries
+        val effectiveIndex = resolved?.index ?: rawIndex
+        val start = effectiveEntries[effectiveIndex]
+        if (start.isVideo && !start.isLive && effectiveEntries.size > 1) {
+            library.saveVideoQueue(effectiveEntries, effectiveIndex)
+        }
         val resume = resumePosition(start)
         // 光盘镜像只能用 VLC 内核播放
         if (VlcPlayer.needsVlc(start.title)) {
-            playWithVlc(start, resume, entries)
+            playWithVlc(start, resume, effectiveEntries)
+            if (start.isVideo && !start.isLive && effectiveEntries.size <= 1) enrichSingleVideoQueueAsync(start)
             return
         }
         val chosenKernel = manualEntryKernel[start.uri] ?: when {
@@ -997,11 +1029,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         when (targetKernel) {
             PlayerKernel.MPV -> {
-                playWithMpv(start, resume, entries)
+                playWithMpv(start, resume, effectiveEntries)
+                if (start.isVideo && !start.isLive && effectiveEntries.size <= 1) enrichSingleVideoQueueAsync(start)
                 return
             }
             PlayerKernel.VLC -> {
-                playWithVlc(start, if (start.isLive) 0L else resume, entries)
+                playWithVlc(start, if (start.isLive) 0L else resume, effectiveEntries)
+                if (start.isVideo && !start.isLive && effectiveEntries.size <= 1) enrichSingleVideoQueueAsync(start)
                 return
             }
             PlayerKernel.MEDIA3, PlayerKernel.AUTO -> {}
@@ -1015,7 +1049,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         _player.value = exoPlayer
         // 连播队列里跳过光盘镜像，ExoPlayer 打不开
-        queue = entries.filter { it == start || !VlcPlayer.needsVlc(it.title) }
+        queue = effectiveEntries.filter { it == start || !VlcPlayer.needsVlc(it.title) }
         if (start.isVideo || start.isLive) {
             if (_state.value.infiniteShuffle) exoPlayer.shuffleModeEnabled = false
         } else if (_state.value.infiniteShuffle) {
@@ -1032,6 +1066,37 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         exoPlayer.playWhenReady = true
         exoPlayer.prepare()
         startPlaybackService()
+        if (start.isVideo && !start.isLive && queue.size <= 1) {
+            enrichSingleVideoQueueAsync(start)
+        }
+    }
+
+    /** 单集续播时异步补全 NAS（WebDAV / OpenList）、媒体服务器（Emby / Jellyfin / Plex）或本地同目录剧集队列，不打断当前播放。 */
+    private fun enrichSingleVideoQueueAsync(start: MediaEntry) {
+        if (!start.isVideo || start.isLive) return
+        queueEnrichJob?.cancel()
+        queueEnrichJob = viewModelScope.launch {
+            val resolved = withContext(Dispatchers.IO) {
+                VideoQueueResolver.resolveAsync(getApplication(), library, start)
+            } ?: return@launch
+            if (_state.value.current?.uri != start.uri || queue.size > 1) return@launch
+            val expanded = if (usingExternalKernel) {
+                resolved.entries
+            } else {
+                resolved.entries.filter { it.uri == start.uri || !VlcPlayer.needsVlc(it.title) }
+            }
+            val curIdx = expanded.indexOfFirst { it.uri == start.uri }
+            if (curIdx < 0 || expanded.size <= 1) return@launch
+            queue = expanded
+            if (!usingExternalKernel && exoPlayer.mediaItemCount == 1) {
+                val before = expanded.subList(0, curIdx).map(::itemOf)
+                val after = expanded.subList(curIdx + 1, expanded.size).map(::itemOf)
+                if (before.isNotEmpty()) exoPlayer.addMediaItems(0, before)
+                if (after.isNotEmpty()) exoPlayer.addMediaItems(after)
+            }
+            library.saveVideoQueue(expanded, curIdx)
+            _state.update { it.copy(queueVersion = it.queueVersion + 1) }
+        }
     }
 
     /** 上次看到的位置；快看完的从头开始。直播没有"上次看到哪"，总是从最新画面开始。 */

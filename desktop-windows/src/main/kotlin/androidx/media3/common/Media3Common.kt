@@ -663,7 +663,9 @@ interface Player {
     fun setMediaItems(mediaItems: List<MediaItem>, startIndex: Int, startPositionMs: Long)
     fun setMediaItems(mediaItems: List<MediaItem>, resetPosition: Boolean)
     fun addMediaItem(mediaItem: MediaItem)
+    fun addMediaItem(index: Int, mediaItem: MediaItem) { addMediaItems(index, listOf(mediaItem)) }
     fun addMediaItems(mediaItems: List<MediaItem>)
+    fun addMediaItems(index: Int, mediaItems: List<MediaItem>) { addMediaItems(mediaItems) }
     fun replaceMediaItem(index: Int, mediaItem: MediaItem)
     fun clearMediaItems()
 

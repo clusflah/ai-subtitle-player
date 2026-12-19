@@ -1087,8 +1087,9 @@ private fun PlayerContent(
                         )
                     }
                     // 播放队列（直播时提供频道与节目单入口）
+                    val hasPlaylist = remember(state.queueVersion) { vm.queueSize > 1 }
                     if (isLive) {
-                        if (vm.queueSize > 1) {
+                        if (hasPlaylist) {
                             TextButton(
                                 onClick = { channelSheetTab = 1; showChannels = true },
                                 contentPadding = PaddingValues(horizontal = 8.dp),
@@ -1106,7 +1107,7 @@ private fun PlayerContent(
                         ) {
                             Text("节目单", color = Color.White)
                         }
-                    } else if (vm.queueSize > 1) {
+                    } else if (hasPlaylist) {
                         TextButton(
                             onClick = { showChannels = true },
                             modifier = Modifier.tvFocusRing(RoundedCornerShape(50), color = Color.White, scale = true, fillBackground = true),
@@ -1473,7 +1474,7 @@ private fun PlayerContent(
                 } else Spacer(Modifier.height(4.dp))
                 // 播放键居中，左右各一个上一集/下一集；外侧两组对称：
                 // 手机左=字幕、AI 字幕，右=旋转、更多；电视左=字幕、AI 字幕，右=倍速、更多（电视不能转屏）
-                val canSkip = vm.queueSize > 1
+                val canSkip = remember(state.queueVersion) { vm.queueSize > 1 }
                 LiquidDock(
                     count = 7,
                     activeSlot = targetSlot,
@@ -1819,7 +1820,7 @@ private fun PlayerContent(
             onDismissRequest = { showChannels = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         ) {
-            val channels = vm.queueEntries
+            val channels = remember(state.queueVersion) { vm.queueEntries }
             val currentIndex = channels.indexOfFirst { it.uri == state.current?.uri }
             if (isLive) {
                 LiveChannelEpgSheet(

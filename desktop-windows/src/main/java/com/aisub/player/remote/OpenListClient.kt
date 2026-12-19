@@ -56,7 +56,10 @@ class OpenListClient(private val server: Server) : RemoteClient {
             RemoteItem(name, itemPath, isDir, o.optLong("size"), playUrl)
         }
             .distinctBy { (if (it.isDir) "d:" else "f:") + it.path }
-            .sortedWith(compareBy({ !it.isDir }, { it.name.lowercase() }))
+            .sortedWith { a, b ->
+                if (a.isDir != b.isDir) if (a.isDir) -1 else 1
+                else com.aisub.player.manga.NaturalOrder.compare(a.name, b.name)
+            }
     }
 
     /** 按关键词检索 OpenList 中的视频或剧集目录；若服务端未开启全局索引则回退扫描根目录。 */

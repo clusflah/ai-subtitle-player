@@ -62,12 +62,67 @@ class AppStore(context: Context) {
     )
 
     /** 只清空音乐（music = true）或视频的播放记录 */
-    fun clearHistory(music: Boolean) = writeArray(
-        "history",
-        history().filter { it.entry.isMusic != music }.map {
-            JSONObject().put("entry", it.entry.toJson()).put("position", it.positionMs).put("playedAt", it.playedAt)
-        },
-    )
+    fun clearHistory(music: Boolean) {
+        writeArray(
+            "history",
+            history().filter { it.entry.isMusic != music }.map {
+                JSONObject().put("entry", it.entry.toJson()).put("position", it.positionMs).put("playedAt", it.playedAt)
+            },
+        )
+        if (!music) {
+            prefs.edit().remove(KEY_VIDEO_QUEUES).apply()
+        }
+    }
+
+    // ---- 视频剧集/目录播放队列快照（用于「继续观看」恢复播放列表与自动连播） ----
+
+    @Synchronized
+    fun saveVideoQueue(entries: List<MediaEntry>, currentIndex: Int) {
+        val videos = entries.filter { it.isVideo && !it.isLive }
+        if (videos.size <= 1) return
+        val origCur = entries.getOrNull(currentIndex)
+        val mappedIdx = origCur?.let { c -> videos.indexOfFirst { it.uri == c.uri }.takeIf { it >= 0 } }
+            ?: currentIndex.coerceIn(videos.indices)
+        val cur = videos[mappedIdx]
+        val scoped = scopeVideoQueueForPersistence(videos, cur) ?: return
+        val scopedIdx = scoped.indexOfFirst { it.uri == cur.uri }.coerceAtLeast(0)
+        val trimmed = trimVideoQueueAroundIndex(scoped, scopedIdx, MAX_SAVED_VIDEO_QUEUE)
+        if (trimmed.size <= 1) return
+        val newUris = trimmed.mapTo(HashSet()) { it.uri }
+        val existing = readArray(KEY_VIDEO_QUEUES).filterNot { obj ->
+            val arr = obj.optJSONArray("items") ?: return@filterNot true
+            var overlaps = false
+            for (i in 0 until arr.length()) {
+                val uri = arr.optJSONObject(i)?.optString("uri").orEmpty()
+                if (uri in newUris) {
+                    overlaps = true
+                    break
+                }
+            }
+            overlaps
+        }
+        val entryObj = JSONObject()
+            .put("updatedAt", System.currentTimeMillis())
+            .put("items", JSONArray(trimmed.map { it.toJson() }))
+        writeArray(KEY_VIDEO_QUEUES, (listOf(entryObj) + existing).take(MAX_SAVED_VIDEO_QUEUES))
+    }
+
+    @Synchronized
+    fun videoQueueFor(uri: String): List<MediaEntry>? {
+        if (uri.isBlank()) return null
+        for (obj in readArray(KEY_VIDEO_QUEUES)) {
+            val arr = obj.optJSONArray("items") ?: continue
+            val list = ArrayList<MediaEntry>(arr.length())
+            var found = false
+            for (i in 0 until arr.length()) {
+                val item = runCatching { MediaEntry.fromJson(arr.getJSONObject(i)) }.getOrNull() ?: continue
+                if (item.uri == uri) found = true
+                list += item
+            }
+            if (found && list.size > 1) return list
+        }
+        return null
+    }
 
     // ---- 播放列表 ----
 
@@ -221,6 +276,33 @@ class AppStore(context: Context) {
 
     companion object {
         private const val MAX_HISTORY = 50
+        private const val MAX_SAVED_VIDEO_QUEUES = 24
+        private const val MAX_SAVED_VIDEO_QUEUE = 200
+        private const val KEY_VIDEO_QUEUES = "videoQueues"
+
+        internal fun scopeVideoQueueForPersistence(videos: List<MediaEntry>, current: MediaEntry): List<MediaEntry>? {
+            if (videos.size <= 1) return null
+            // 若队列来自跨目录的「全部本地视频」，仅保留同一文件夹或同一剧集，避免把无关视频存成连播列表
+            if (current.folder.isNotBlank() && videos.any { it.folder.isNotBlank() && it.folder != current.folder }) {
+                val sameFolder = videos.filter { it.folder == current.folder }
+                if (sameFolder.size > 1) return sameFolder
+                val key = PlaybackStore.seriesKey(current)
+                val sameSeries = if (key != null) videos.filter { PlaybackStore.seriesKey(it) == key } else emptyList()
+                return sameSeries.takeIf { it.size > 1 }
+            }
+            return videos
+        }
+
+        internal fun trimVideoQueueAroundIndex(
+            queue: List<MediaEntry>,
+            index: Int,
+            maxItems: Int = MAX_SAVED_VIDEO_QUEUE,
+        ): List<MediaEntry> {
+            if (queue.size <= maxItems) return queue
+            val safeIdx = index.coerceIn(queue.indices)
+            val start = (safeIdx - maxItems / 2).coerceIn(0, queue.size - maxItems)
+            return queue.subList(start, start + maxItems).toList()
+        }
     }
 }
 

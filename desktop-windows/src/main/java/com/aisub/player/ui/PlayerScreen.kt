@@ -1078,6 +1078,7 @@ private fun PlayerContent(
                 Modifier
                     .fillMaxWidth()
                     .background(Brush.verticalGradient(listOf(Color(0x88000000), Color.Transparent)))
+                    .consumeCardPointerEvents()
                     .statusBarsPadding()
                     .padding(horizontal = 4.dp, vertical = 4.dp),
             ) {
@@ -1118,8 +1119,9 @@ private fun PlayerContent(
                         }
                     }
                     // 播放队列（直播时提供频道与节目单入口）
+                    val hasPlaylist = remember(state.queueVersion) { vm.queueSize > 1 }
                     if (isLive) {
-                        if (vm.queueSize > 1) {
+                        if (hasPlaylist) {
                             TextButton(
                                 onClick = { channelSheetTab = 1; showChannels = true },
                                 contentPadding = PaddingValues(horizontal = 8.dp),
@@ -1137,7 +1139,7 @@ private fun PlayerContent(
                         ) {
                             Text("节目单", color = Color.White)
                         }
-                    } else if (vm.queueSize > 1) {
+                    } else if (hasPlaylist) {
                         TextButton(
                             onClick = { showChannels = true },
                             modifier = Modifier.tvFocusRing(RoundedCornerShape(50), color = Color.White, scale = true, fillBackground = true),
@@ -1295,6 +1297,7 @@ private fun PlayerContent(
                         if (LocalLiquidGlassEnabled.current) it
                         else it.background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xCC000000))))
                     }
+                    .consumeCardPointerEvents()
                     .navigationBarsPadding()
                     .padding(horizontal = 16.dp, vertical = 8.dp),
             ) {
@@ -1443,7 +1446,7 @@ private fun PlayerContent(
                 } else Spacer(Modifier.height(4.dp))
                 // 播放键居中，左右各一个上一集/下一集；外侧两组对称：
                 // 桌面端宽窗口下左右对称放置「亮度调节条」与「音量调节条」液态玻璃胶囊，窄窗口自适应为双列调节行
-                val canSkip = vm.queueSize > 1
+                val canSkip = remember(state.queueVersion) { vm.queueSize > 1 }
                 var brightnessDragging by remember { mutableStateOf(false) }
                 var volumeDragging by remember { mutableStateOf(false) }
                 LaunchedEffect(dragging != null, brightnessDragging, volumeDragging) {
@@ -1920,7 +1923,7 @@ private fun PlayerContent(
 
     // ---- 播放队列 / 直播频道与节目单面板 ----
     if (showChannels) {
-        val channels = vm.queueEntries
+        val channels = remember(state.queueVersion) { vm.queueEntries }
         val currentIndex = channels.indexOfFirst { it.uri == state.current?.uri }
         AppSheet(
             onDismissRequest = { showChannels = false },

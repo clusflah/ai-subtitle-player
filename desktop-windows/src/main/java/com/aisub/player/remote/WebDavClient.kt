@@ -40,7 +40,10 @@ class WebDavClient(private val server: Server) : RemoteClient {
             resp.body?.string().orEmpty()
         }
         parse(xml, base).filter { it.name.isNotEmpty() && it.path.trimEnd('/') != dirPath.trimEnd('/') }
-            .sortedWith(compareBy({ !it.isDir }, { it.name.lowercase() }))
+            .sortedWith { a, b ->
+                if (a.isDir != b.isDir) if (a.isDir) -1 else 1
+                else com.aisub.player.manga.NaturalOrder.compare(a.name, b.name)
+            }
     }
 
     override suspend fun rename(parent: String, item: RemoteItem, newName: String) = withContext(Dispatchers.IO) {

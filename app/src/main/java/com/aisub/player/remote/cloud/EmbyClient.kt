@@ -233,12 +233,47 @@ class EmbyClient(server: Server) : CloudClient(server), MediaBrowser {
     /** 剧集的各季、季的各集、专辑的曲目；歌手的专辑按艺人查 */
     override suspend fun children(ratingKey: String): List<ServerItem> = withContext(Dispatchers.IO) {
         val parent = get("/Users/$uid/Items/$ratingKey")
-        val params = if (parent.optString("Type") == "MusicArtist") {
+        val parentType = parent.optString("Type")
+        if (parentType == "Season") {
+            val seriesId = parent.optString("SeriesId")
+            if (seriesId.isNotEmpty()) {
+                val showEps = runCatching {
+                    get("/Shows/$seriesId/Episodes", browseFields + mapOf("SeasonId" to ratingKey, "UserId" to uid))
+                        .optJSONArray("Items").objects().map(::item)
+                }.getOrDefault(emptyList())
+                if (showEps.isNotEmpty()) return@withContext showEps
+            }
+            val direct = get(
+                "/Users/$uid/Items",
+                browseFields + mapOf("ParentId" to ratingKey, "SortBy" to "ParentIndexNumber,IndexNumber,SortName"),
+            ).optJSONArray("Items").objects().map(::item)
+            if (direct.isNotEmpty()) return@withContext direct
+            return@withContext get(
+                "/Users/$uid/Items",
+                browseFields + mapOf(
+                    "Recursive" to "true",
+                    "IncludeItemTypes" to "Episode",
+                    "SeasonId" to ratingKey,
+                    "SortBy" to "ParentIndexNumber,IndexNumber,SortName",
+                ),
+            ).optJSONArray("Items").objects().map(::item)
+        }
+        val params = if (parentType == "MusicArtist") {
             mapOf("ArtistIds" to ratingKey, "IncludeItemTypes" to "MusicAlbum", "Recursive" to "true", "SortBy" to "ProductionYear,SortName")
         } else {
             mapOf("ParentId" to ratingKey, "SortBy" to "ParentIndexNumber,IndexNumber,SortName")
         }
-        get("/Users/$uid/Items", browseFields + params).optJSONArray("Items").objects().map(::item)
+        val items = get("/Users/$uid/Items", browseFields + params).optJSONArray("Items").objects().map(::item)
+        if (items.isNotEmpty() || parentType != "Series") return@withContext items
+        val seasons = runCatching {
+            get("/Shows/$ratingKey/Seasons", browseFields + mapOf("UserId" to uid))
+                .optJSONArray("Items").objects().map(::item)
+        }.getOrDefault(emptyList())
+        if (seasons.isNotEmpty()) return@withContext seasons
+        runCatching {
+            get("/Shows/$ratingKey/Episodes", browseFields + mapOf("UserId" to uid))
+                .optJSONArray("Items").objects().map(::item)
+        }.getOrDefault(emptyList())
     }
 
     override suspend fun search(query: String): List<ServerItem> = withContext(Dispatchers.IO) {
