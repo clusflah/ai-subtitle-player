@@ -14,18 +14,23 @@ import com.voxmusic.app.media.HistoryItem
 import com.voxmusic.app.media.MediaEntry
 import com.voxmusic.app.media.MusicAppStore
 import com.voxmusic.app.media.WebStreamingMusicPlayer
+import com.voxmusic.app.muse.MusePlaybackLauncher
+import com.voxmusic.app.muse.MusePlaybackRequest
 import com.voxmusic.app.music.MusicFeatures
 import com.voxmusic.app.music.WebStreamingMusic
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 /**
- * 应用未在前台时从桌面小组件点播放：在后台服务里直接用 [WebStreamingMusicPlayer] 恢复最近收听的 Apple Music / Spotify 歌曲。
- * 打开主界面后无缝移交队列与播放状态。
+ * 应用未在前台时从桌面小组件点播放，或由 Meta Muse 定时/远程后台拉起播放：
+ * 在后台服务里直接用 [WebStreamingMusicPlayer] 播放 Apple Music / Spotify / YouTube Music 歌曲，
+ * 支持音量调节、随机播放、后台睡眠定时；打开主界面后无缝移交队列与播放状态。
  */
 @UnstableApi
 internal object WidgetPlayback {
@@ -44,6 +49,7 @@ internal object WidgetPlayback {
     private var app: Application? = null
     private var scope: CoroutineScope? = null
     private var music: MusicFeatures? = null
+    private var sleepJob: Job? = null
 
     fun recentSongs(context: Context): List<HistoryItem> =
         MusicAppStore(context).history()
@@ -71,6 +77,93 @@ internal object WidgetPlayback {
             val duration = first.entry.durationMs
             resume = first.positionMs.takeIf { duration <= 0L || it < duration - 10_000L } ?: 0L
         }
+        return startQueueInternal(service, startQueue, startIdx, resume, shuffle = false, sleepMinutes = null)
+    }
+
+    /** 处理由 Muse 定时闹钟或远程播控指令触发的后台播放/控制请求。 */
+    fun handleMuseRequest(service: MediaSessionService, req: MusePlaybackRequest): Boolean {
+        val app = service.application
+        MusePlaybackLauncher.applyVolumeIfRequested(app, req.volumePercent)
+        when (req.action) {
+            "pause" -> {
+                (player ?: PlaybackService.session?.player)?.pause()
+                return player != null || PlaybackService.session != null
+            }
+            "stop" -> {
+                (player ?: PlaybackService.session?.player)?.pause()
+                release()
+                return false
+            }
+            "next" -> {
+                val p = player ?: PlaybackService.session?.player ?: return false
+                if (p.hasNextMediaItem()) p.seekToNextMediaItem()
+                p.play()
+                return true
+            }
+            "previous" -> {
+                val p = player ?: PlaybackService.session?.player ?: return false
+                if (p.hasPreviousMediaItem()) p.seekToPreviousMediaItem() else p.seekTo(0L)
+                p.play()
+                return true
+            }
+            "resume" -> {
+                val existing = player ?: PlaybackService.session?.player
+                if (existing != null) {
+                    scheduleBackgroundSleep(req.sleepMinutes)
+                    existing.play()
+                    return true
+                }
+                val ok = start(service)
+                if (ok) scheduleBackgroundSleep(req.sleepMinutes)
+                return ok
+            }
+            else -> {
+                val entries = req.entries
+                if (entries.isEmpty()) {
+                    val ok = start(service)
+                    if (ok) scheduleBackgroundSleep(req.sleepMinutes)
+                    return ok
+                }
+                val idx = req.startIndex.coerceIn(entries.indices)
+                return startQueueInternal(
+                    service = service,
+                    startQueue = entries,
+                    startIdx = idx,
+                    resumeMs = 0L,
+                    shuffle = req.shuffle,
+                    sleepMinutes = req.sleepMinutes,
+                )
+            }
+        }
+    }
+
+    private fun startQueueInternal(
+        service: MediaSessionService,
+        startQueue: List<MediaEntry>,
+        startIdx: Int,
+        resumeMs: Long,
+        shuffle: Boolean,
+        sleepMinutes: Int?,
+    ): Boolean {
+        if (startQueue.isEmpty()) return false
+        val app = service.application
+        val st = MusicAppStore(app)
+        val safeIdx = startIdx.coerceIn(startQueue.indices)
+
+        // 若后台播放器已存在，直接切换队列无需重建 MediaSession
+        val existingPlayer = player
+        val existingSession = session
+        if (existingPlayer != null && existingSession != null) {
+            queue = startQueue
+            existingPlayer.shuffleModeEnabled = shuffle
+            existingPlayer.setMediaItems(queue.map(::itemOf), safeIdx, resumeMs)
+            existingPlayer.prepare()
+            existingPlayer.play()
+            music?.onEntryChanged(queue[safeIdx])
+            st.savePlaybackSession(queue, safeIdx, resumeMs)
+            scheduleBackgroundSleep(sleepMinutes)
+            return true
+        }
 
         val sc = MainScope()
         val settings = SettingsRepository(app).load()
@@ -82,7 +175,8 @@ internal object WidgetPlayback {
         m = MusicFeatures(app, sc, player = { p }, settings = { settings })
 
         queue = startQueue
-        p.setMediaItems(queue.map(::itemOf), startIdx, resume)
+        p.shuffleModeEnabled = shuffle
+        p.setMediaItems(queue.map(::itemOf), safeIdx, resumeMs)
         p.addListener(saver)
 
         val s = MediaSession.Builder(service, p)
@@ -100,8 +194,10 @@ internal object WidgetPlayback {
         service.addSession(s)
         p.prepare()
         p.play()
+        st.savePlaybackSession(queue, safeIdx, resumeMs)
         NowPlayingWidget.attach(app, p)
-        m.onEntryChanged(queue[startIdx])
+        m.onEntryChanged(queue[safeIdx])
+        scheduleBackgroundSleep(sleepMinutes)
 
         sc.launch {
             m.state.distinctUntilChanged { a, b -> a.tags == b.tags && a.cover === b.cover }.collect { ms ->
@@ -118,6 +214,17 @@ internal object WidgetPlayback {
         return true
     }
 
+    private fun scheduleBackgroundSleep(minutes: Int?) {
+        sleepJob?.cancel()
+        sleepJob = null
+        if (minutes == null || minutes <= 0) return
+        val sc = scope ?: return
+        sleepJob = sc.launch {
+            delay(minutes * 60_000L)
+            player?.pause()
+        }
+    }
+
     fun takeOver(): Handover? {
         val p = player ?: return null
         val h = Handover(
@@ -131,6 +238,8 @@ internal object WidgetPlayback {
     }
 
     fun release() {
+        sleepJob?.cancel()
+        sleepJob = null
         val p = player ?: return
         save(p)
         p.removeListener(saver)

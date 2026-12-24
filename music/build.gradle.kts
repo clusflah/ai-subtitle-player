@@ -15,8 +15,8 @@ android {
         applicationId = "com.voxmusic.app"
         minSdk = 23
         targetSdk = 36
-        versionCode = 29
-        versionName = "1.0.28"
+        versionCode = 30
+        versionName = "1.0.29"
     }
 
     signingConfigs {
@@ -98,6 +98,7 @@ dependencies {
     implementation("androidx.media3:media3-session:1.9.0")
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("androidx.work:work-runtime-ktx:2.9.1")
 
     // AI 歌词翻译与 AI 荐歌
     implementation("com.anthropic:anthropic-java:2.34.0")

@@ -27,12 +27,17 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.media3.common.util.UnstableApi
 import com.voxmusic.app.meta.DiscoverItem
+import com.voxmusic.app.muse.MuseConfig
+import com.voxmusic.app.muse.MusePlaybackLauncher
+import com.voxmusic.app.muse.MuseSync
 import com.voxmusic.app.music.SpotifyAppRemoteBridge
 import com.voxmusic.app.music.WebMusicLoginDialog
 import com.voxmusic.app.music.WebMusicService
 import com.voxmusic.app.music.WebStreamingMusic
 import com.voxmusic.app.ui.AppTheme
+import com.voxmusic.app.ui.MuseHubScreen
 import com.voxmusic.app.ui.MusicDiscoverAiRecommendScreen
 import com.voxmusic.app.ui.MusicDiscoverChartScreen
 import com.voxmusic.app.ui.MusicDiscoverDetailScreen
@@ -44,6 +49,7 @@ import com.voxmusic.app.ui.NowPlayingBar
 import com.voxmusic.app.ui.ProvideScreenClass
 import com.voxmusic.app.ui.QuickLoginPromptDialog
 import com.voxmusic.app.ui.appMainBackground
+import kotlinx.coroutines.delay
 
 private sealed interface MusicScreen {
     data object Home : MusicScreen
@@ -53,6 +59,7 @@ private sealed interface MusicScreen {
     data class PlaylistDetail(val id: String) : MusicScreen
     data object History : MusicScreen
     data object Settings : MusicScreen
+    data class MuseHub(val initialTab: Int = 0) : MusicScreen
 }
 
 private data class PendingSmartPlay(
@@ -61,6 +68,7 @@ private data class PendingSmartPlay(
     val index: Int,
 )
 
+@androidx.annotation.OptIn(UnstableApi::class)
 class MainActivity : ComponentActivity() {
 
     private val vm: MusicViewModel by viewModels()
@@ -110,6 +118,16 @@ class MainActivity : ComponentActivity() {
                     WebStreamingMusic.refreshAuthState(this@MainActivity)
                 }
 
+                // 前台打开期间每 25 秒轻量同步 Muse 桥接，秒级接收推荐歌单与播控指令
+                LaunchedEffect(Unit) {
+                    while (true) {
+                        delay(25_000L)
+                        if (MuseConfig.configured(this@MainActivity) && MuseConfig.autoSync(this@MainActivity)) {
+                            MuseSync.syncNow(this@MainActivity, forceFullReplace = false)
+                        }
+                    }
+                }
+
                 AppTheme(ui.settings.appBackground, ui.settings.appDarkMode, ui.settings.liquidGlass) {
                     val view = LocalView.current
                     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
@@ -135,6 +153,7 @@ class MainActivity : ComponentActivity() {
                                 onOpenDetail = { item, q, idx -> push(MusicScreen.SongDetail(item, q, idx)) },
                                 onOpenChart = { id -> push(MusicScreen.Chart(id)) },
                                 onOpenAiRecommend = { prompt -> push(MusicScreen.AiRecommend(prompt)) },
+                                onOpenMuseHub = { push(MusicScreen.MuseHub(0)) },
                                 onOpenAppSettings = { push(MusicScreen.Settings) },
                             )
                             is MusicScreen.Chart -> MusicDiscoverChartScreen(
@@ -178,6 +197,14 @@ class MainActivity : ComponentActivity() {
                                 onBack = pop,
                                 onOpenPlaylist = { id -> push(MusicScreen.PlaylistDetail(id)) },
                                 onOpenHistory = { push(MusicScreen.History) },
+                                onOpenMuseHub = { push(MusicScreen.MuseHub(0)) },
+                            )
+                            is MusicScreen.MuseHub -> MuseHubScreen(
+                                vm = vm,
+                                initialTab = screen.initialTab,
+                                onBack = pop,
+                                onJumpToPlayer = jumpToPlayer,
+                                onOpenSettings = { push(MusicScreen.Settings) },
                             )
                         }
                         }
@@ -235,6 +262,11 @@ class MainActivity : ComponentActivity() {
         handleIntent(intent)
     }
 
+    override fun onResume() {
+        super.onResume()
+        MuseSync.onForeground(this)
+    }
+
     override fun onPause() {
         super.onPause()
         vm.savePosition(sync = true)
@@ -248,10 +280,21 @@ class MainActivity : ComponentActivity() {
         vm.savePosition(sync = true)
     }
 
+    @androidx.annotation.OptIn(UnstableApi::class)
     private fun handleIntent(intent: Intent?) {
         val data = intent?.data
         if (SpotifyAppRemoteBridge.isCallbackUri(data)) {
             SpotifyAppRemoteBridge.handleOAuthCallback(this, data!!)
+            return
+        }
+        if (intent?.action == ACTION_MUSE_PLAY) {
+            val reqId = intent.getStringExtra(PlaybackService.EXTRA_MUSE_REQUEST_ID)
+            val req = MusePlaybackLauncher.popPendingRequest(this, reqId)
+            if (req != null) {
+                vm.handleMusePlaybackRequest(req)
+            }
+            while (navStack.size > 1) navStack.removeAt(navStack.lastIndex)
+            jumpToPlayerNonce.intValue++
             return
         }
         if (intent?.action == ACTION_OPEN_PLAYER) {
@@ -262,5 +305,6 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val ACTION_OPEN_PLAYER = "com.voxmusic.app.OPEN_PLAYER"
+        const val ACTION_MUSE_PLAY = "com.voxmusic.app.MUSE_PLAY"
     }
 }

@@ -1,8 +1,13 @@
 package com.voxmusic.app
 
 import android.app.Application
+import androidx.media3.common.util.UnstableApi
+import com.voxmusic.app.muse.MuseScheduleEngine
+import com.voxmusic.app.muse.MuseStore
+import com.voxmusic.app.muse.MuseSync
 import com.voxmusic.app.net.AppProxy
 
+@androidx.annotation.OptIn(UnstableApi::class)
 class VoxMusicApp : Application() {
     override fun onCreate() {
         super.onCreate()
@@ -19,6 +24,9 @@ class VoxMusicApp : Application() {
             settings.proxyUsername,
             settings.proxyPassword,
         )
+        MuseStore.ensureInit(this)
+        MuseScheduleEngine.reschedule(this)
+        MuseSync.schedule(this)
     }
 
     override fun onTrimMemory(level: Int) {

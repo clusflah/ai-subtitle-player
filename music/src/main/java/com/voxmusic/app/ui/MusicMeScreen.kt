@@ -477,6 +477,7 @@ fun MusicSettingsScreen(
     onBack: () -> Unit,
     onOpenPlaylist: (String) -> Unit = {},
     onOpenHistory: () -> Unit = {},
+    onOpenMuseHub: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val uiState by vm.state.collectAsStateWithLifecycle()
@@ -899,6 +900,9 @@ fun MusicSettingsScreen(
                     }
                 }
             }
+
+            // 4.5 Meta Muse 接入（推荐歌曲、后台拉起播放器与定时播歌）
+            MuseSettingsSection(onOpenMuseHub = onOpenMuseHub)
 
             // 5. 外观与主题
             SurfaceCard(Modifier.fillMaxWidth()) {

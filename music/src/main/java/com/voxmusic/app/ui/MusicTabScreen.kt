@@ -130,6 +130,7 @@ fun MusicTabScreen(
     onOpenDetail: (DiscoverItem, List<DiscoverItem>, Int) -> Unit,
     onOpenChart: (String) -> Unit,
     onOpenAiRecommend: (String) -> Unit,
+    onOpenMuseHub: () -> Unit = {},
     onOpenAppSettings: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -337,6 +338,7 @@ fun MusicTabScreen(
                     onOpenChart = onOpenChart,
                     onOpenAiRecommend = onOpenAiRecommend,
                     onOpenSongRecognize = { showSongRecognize = true },
+                    onOpenMuseHub = onOpenMuseHub,
                 )
             },
             libraryTabContent = {

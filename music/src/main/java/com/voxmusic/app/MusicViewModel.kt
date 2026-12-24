@@ -23,7 +23,12 @@ import com.voxmusic.app.media.WebStreamingMusicPlayer
 import com.voxmusic.app.meta.DiscoverItem
 import com.voxmusic.app.meta.MusicDiscoverRepository
 import com.voxmusic.app.meta.MusicRecommendationEngine
+import com.voxmusic.app.muse.MusePlaybackLauncher
+import com.voxmusic.app.muse.MusePlaybackRequest
+import com.voxmusic.app.muse.MuseRecommendation
+import com.voxmusic.app.muse.MuseStore
 import com.voxmusic.app.music.MusicFeatures
+import org.json.JSONObject
 import com.voxmusic.app.music.MusicSourceStore
 import com.voxmusic.app.music.SmartMusicSourceResolver
 import com.voxmusic.app.music.WebMusicService
@@ -113,6 +118,24 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
         flushPlaybackTime()
         savePosition(sync = true)
     }
+    private val museCommandCallback: (MusePlaybackRequest) -> Boolean = { req ->
+        handleMusePlaybackRequest(req)
+    }
+    private val nowPlayingSnapshotCallback: () -> JSONObject? = {
+        val cur = _state.value.current
+        if (cur == null) null
+        else {
+            val tags = music.state.value.tags
+            val meta = TrackMetadataRegistry.find(cur.uri)
+            val svc = WebMusicService.fromUri(cur.uri)?.label.orEmpty()
+            JSONObject()
+                .put("title", tags?.title?.takeIf { it.isNotBlank() } ?: meta?.title ?: cur.displayTitle)
+                .put("artist", tags?.artist?.takeIf { it.isNotBlank() } ?: meta?.artist.orEmpty())
+                .put("album", tags?.album?.takeIf { it.isNotBlank() } ?: meta?.album.orEmpty())
+                .put("service", svc)
+                .put("playing", player.isPlaying)
+        }
+    }
 
     private val playerListener = object : Player.Listener {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -198,6 +221,8 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
     init {
         restoreSavedPlayMode()
         PlaybackService.onBeforeTaskRemoved = taskRemovedCallback
+        PlaybackService.onMuseCommand = museCommandCallback
+        PlaybackService.nowPlayingSnapshot = nowPlayingSnapshotCallback
         player.addListener(playerListener)
 
         if (widgetHandover == null) {
@@ -437,6 +462,80 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
             preferredIndex = preferredIndex,
         )
         play(entries, startIdx)
+    }
+
+    /** 直接播放 Muse 推荐歌单（从指定下标开播），并记录已听时间。 */
+    fun playMuseRecommendation(rec: MuseRecommendation, startIndex: Int = 0): Boolean {
+        if (rec.songs.isEmpty()) return false
+        val app = getApplication<Application>()
+        val entries = MusePlaybackLauncher.buildEntriesFromSongs(app, rec.songs, seedPrefix = "muse_rec_${rec.id}")
+        if (entries.isEmpty()) return false
+        MuseStore.markRecommendationPlayed(app, rec.id)
+        play(entries, startIndex.coerceIn(entries.indices))
+        return true
+    }
+
+    /** 把 Muse 推荐歌单保存为本地歌单。 */
+    fun saveMuseRecommendationAsPlaylist(rec: MuseRecommendation): Playlist? {
+        if (rec.songs.isEmpty()) return null
+        val app = getApplication<Application>()
+        val entries = MusePlaybackLauncher.buildEntriesFromSongs(app, rec.songs, seedPrefix = "muse_pl_${rec.id}")
+        if (entries.isEmpty()) return null
+        val created = store.createPlaylist(rec.title.ifBlank { "Muse 推荐" })
+        val updated = store.playlists().map { p ->
+            if (p.id == created.id) p.copy(items = entries, updatedAt = System.currentTimeMillis()) else p
+        }
+        store.savePlaylists(updated)
+        refreshLibraryStore()
+        return updated.firstOrNull { it.id == created.id }
+    }
+
+    /** 响应来自 Muse 定时闹钟或远程播控指令的播放/控制请求（当 ViewModel 在线时直接无缝接管）。 */
+    fun handleMusePlaybackRequest(req: MusePlaybackRequest): Boolean {
+        if (cleared) return false
+        val app = getApplication<Application>()
+        MusePlaybackLauncher.applyVolumeIfRequested(app, req.volumePercent)
+        when (req.action) {
+            "pause", "stop" -> {
+                player.pause()
+                return true
+            }
+            "next" -> {
+                skipNext()
+                return true
+            }
+            "previous" -> {
+                skipPrevious()
+                return true
+            }
+            "resume" -> {
+                req.sleepMinutes?.let(::setSleepTimer)
+                if (queue.isNotEmpty()) {
+                    startPlaybackService()
+                    if (player.playbackState == Player.STATE_IDLE) player.prepare()
+                    player.play()
+                    return true
+                }
+                val recent = WidgetPlayback.recentSongs(app).map { it.entry }
+                if (recent.isNotEmpty()) {
+                    play(recent, 0)
+                    return true
+                }
+                return false
+            }
+            else -> {
+                if (req.entries.isEmpty()) return handleMusePlaybackRequest(req.copy(action = "resume"))
+                if (req.shuffle) {
+                    savePlayMode(repeatMode = Player.REPEAT_MODE_ALL, shuffleEnabled = true, infiniteShuffle = false)
+                }
+                play(req.entries, req.startIndex.coerceIn(req.entries.indices))
+                req.sleepMinutes?.let(::setSleepTimer)
+                if (req.recommendationId.isNotBlank()) {
+                    MuseStore.markRecommendationPlayed(app, req.recommendationId)
+                }
+                return true
+            }
+        }
     }
 
     fun playQueueIndex(index: Int) {
@@ -892,6 +991,12 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
         player.removeListener(playerListener)
         if (PlaybackService.onBeforeTaskRemoved === taskRemovedCallback) {
             PlaybackService.onBeforeTaskRemoved = null
+        }
+        if (PlaybackService.onMuseCommand === museCommandCallback) {
+            PlaybackService.onMuseCommand = null
+        }
+        if (PlaybackService.nowPlayingSnapshot === nowPlayingSnapshotCallback) {
+            PlaybackService.nowPlayingSnapshot = null
         }
         sleepJob?.cancel()
         infiniteRefillJob?.cancel()

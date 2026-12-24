@@ -84,6 +84,8 @@ import com.voxmusic.app.meta.MusicHomeSection
 import com.voxmusic.app.meta.MusicQuickTag
 import com.voxmusic.app.meta.MusicRecommendationEngine
 import com.voxmusic.app.meta.RecommendationEngine
+import com.voxmusic.app.muse.MuseRecommendation
+import com.voxmusic.app.muse.MuseStore
 import com.voxmusic.app.music.MusicSourceStore
 import com.voxmusic.app.music.SmartMusicSourceResolver
 import com.voxmusic.app.music.WebStreamingMusic
@@ -108,6 +110,7 @@ fun MusicDiscoverTab(
     onOpenChart: (String) -> Unit,
     onOpenAiRecommend: (String) -> Unit,
     onOpenSongRecognize: (() -> Unit)? = null,
+    onOpenMuseHub: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
@@ -121,6 +124,7 @@ fun MusicDiscoverTab(
     val smartTarget = remember(loggedInServices, activeService) {
         SmartMusicSourceResolver.resolve(loggedInServices, activeService)
     }
+    val museRecommendations by MuseStore.recommendationsFlow.collectAsStateWithLifecycle()
 
     var searchExpanded by rememberSaveable { mutableStateOf(false) }
     var queryInput by remember { mutableStateOf(MusicDiscoverRepository.sessionQueryInput) }
@@ -310,6 +314,13 @@ fun MusicDiscoverTab(
                     onClick = onOpenSongRecognize,
                 )
             }
+            if (onOpenMuseHub != null) {
+                DiscoverQuickJumpButton(
+                    icon = AppIcons.AccessTime,
+                    label = "Muse",
+                    onClick = onOpenMuseHub,
+                )
+            }
             DiscoverQuickJumpButton(
                 icon = AppIcons.AutoAwesome,
                 label = "AI 荐歌",
@@ -487,6 +498,22 @@ fun MusicDiscoverTab(
                     }
                 }
             } else {
+                // Muse 推荐歌单快捷栏（当 Meta Muse 推送了推荐歌曲时展示，点击即播）
+                if (museRecommendations.isNotEmpty()) {
+                    item(key = "muse_discover_recs") {
+                        MuseDiscoverRecommendationsSection(
+                            recommendations = museRecommendations,
+                            onPlayRec = { rec ->
+                                val items = rec.songs.mapIndexed { idx, s -> s.toDiscoverItem("muse_home_$idx") }
+                                if (items.isNotEmpty()) {
+                                    MuseStore.markRecommendationPlayed(context, rec.id)
+                                    onSmartPlay(items.first(), items, 0)
+                                }
+                            },
+                            onOpenHub = { onOpenMuseHub?.invoke() },
+                        )
+                    }
+                }
                 // 快捷榜单标签行（克制微磨砂透明胶囊 + 单色极简线性小图标，收敛所有撞色）
                 item(key = "music_quick_tags") {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
