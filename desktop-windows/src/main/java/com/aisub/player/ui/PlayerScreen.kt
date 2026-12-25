@@ -392,6 +392,8 @@ private fun PlayerContent(
     var tracksAi by remember { mutableStateOf(false) }
     var showMore by remember { mutableStateOf(false) }
     var showCues by remember { mutableStateOf(false) }
+    var subtitleTab by remember { mutableStateOf(SubtitleSheetTab.TRANSCRIPT) }
+    var subtitleQuery by remember { mutableStateOf("") }
     var showOnline by remember { mutableStateOf(false) }
     var showRoles by remember { mutableStateOf(false) }
     var showNav by remember { mutableStateOf(false) }
@@ -1116,6 +1118,18 @@ private fun PlayerContent(
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                             )
+                        }
+                    }
+                    // 字幕全文 / 词表快捷入口（有字幕时一键打开点击词语跳转）
+                    if (!isLive && state.cues.isNotEmpty()) {
+                        TextButton(
+                            onClick = { showCues = true; interactions++ },
+                            contentPadding = PaddingValues(horizontal = 8.dp),
+                            modifier = Modifier.tvFocusRing(RoundedCornerShape(50), color = Color.White, scale = true, fillBackground = true),
+                        ) {
+                            Icon(AppIcons.Description, null, tint = Color.White, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("词表", color = Color.White)
                         }
                     }
                     // 播放队列（直播时提供频道与节目单入口）
@@ -2030,30 +2044,75 @@ private fun PlayerContent(
         OnlineSubtitleSheet(vm, onDismiss = { showOnline = false }, onOpenSettings = { showOnline = false; onOpenSettings() })
     }
 
-    // ---- 字幕列表 ----
+    // ---- 字幕全文 / 词表 / 逐句列表 ----
     if (showCues) {
+        val seekToCueWord: (Cue, String) -> Unit = { cue, word ->
+            val targetMs = (cue.startMs + state.subtitleDelayMs).coerceAtLeast(0L)
+            vm.seekToSubtitleTime(targetMs)
+            player.play()
+            indicator = null to if (word.isNotBlank()) {
+                "已跳至 ${formatSubtitleClock(cue.startMs)} · 「$word」"
+            } else {
+                "已跳至 ${formatSubtitleClock(cue.startMs)}"
+            }
+        }
+        val filteredListCues = remember(state.cues, subtitleQuery) {
+            val q = subtitleQuery.trim()
+            if (q.isEmpty()) state.cues
+            else state.cues.filter {
+                it.text.contains(q, ignoreCase = true) || it.translation?.contains(q, ignoreCase = true) == true
+            }
+        }
         AppSheet(
             onDismissRequest = { showCues = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            title = "字幕列表",
+            title = "字幕全文与词表",
             headerActions = {
                 Text("${state.cues.size} 句", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
             },
         ) {
-            Column(Modifier.fillMaxHeight(0.86f)) {
+            Column(Modifier.fillMaxHeight(0.88f)) {
+                SubtitleBrowserControls(
+                    tab = subtitleTab,
+                    onTabChange = { subtitleTab = it },
+                    query = subtitleQuery,
+                    onQueryChange = { subtitleQuery = it },
+                )
                 Box(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
                     DisplayModeSelector(state.settings.showOriginal, state.settings.showTranslation) { o, t ->
                         vm.updateSettings(state.settings.copy(showOriginal = o, showTranslation = t))
                     }
                 }
-                CueList(
-                    cues = state.cues, current = current, settings = state.settings, roles = state.roles,
-                    onSeek = { vm.seekToSubtitleTime(it.startMs + state.subtitleDelayMs); player.play() },
-                    onRetranslate = { vm.retranslate(it.id) },
-                    onEdit = { editing = it },
-                    onDelete = { vm.deleteCue(it.id); indicator = null to "已删除这句" },
-                    modifier = Modifier.weight(1f),
-                )
+                when (subtitleTab) {
+                    SubtitleSheetTab.TRANSCRIPT -> SubtitleTranscriptView(
+                        cues = state.cues,
+                        current = current,
+                        settings = state.settings,
+                        roles = state.roles,
+                        query = subtitleQuery,
+                        onSeekWord = seekToCueWord,
+                        modifier = Modifier.weight(1f),
+                    )
+                    SubtitleSheetTab.WORD_INDEX -> SubtitleWordIndexView(
+                        cues = state.cues,
+                        current = current,
+                        settings = state.settings,
+                        query = subtitleQuery,
+                        onSeekWord = seekToCueWord,
+                        modifier = Modifier.weight(1f),
+                    )
+                    SubtitleSheetTab.LIST -> CueList(
+                        cues = filteredListCues,
+                        current = current,
+                        settings = state.settings,
+                        roles = state.roles,
+                        onSeek = { seekToCueWord(it, "") },
+                        onRetranslate = { vm.retranslate(it.id) },
+                        onEdit = { editing = it },
+                        onDelete = { vm.deleteCue(it.id); indicator = null to "已删除这句" },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
             }
         }
     }
@@ -2808,7 +2867,7 @@ private fun TrackPanel(vm: MainViewModel, state: UiState, ai: Boolean, onSubtitl
             }
 
             GroupLabel("列表与导出")
-            ActionRow(AppIcons.ListIcon, "字幕列表", subtitle = if (state.cues.isEmpty()) "还没有字幕" else "${state.cues.size} 句，点击跳转，可编辑、复制、删除", enabled = state.cues.isNotEmpty()) {
+            ActionRow(AppIcons.ListIcon, "字幕全文与词表", subtitle = if (state.cues.isEmpty()) "还没有字幕" else "${state.cues.size} 句，支持点击词语跳转、搜索、编辑、复制、删除", enabled = state.cues.isNotEmpty()) {
                 onSubtitleAction(SubtitleAction.LIST)
             }
             ActionRow(AppIcons.Download, "导出字幕", subtitle = "双语 / 仅译文 / 仅原文 SRT", enabled = state.cues.isNotEmpty()) { onSubtitleAction(SubtitleAction.EXPORT) }

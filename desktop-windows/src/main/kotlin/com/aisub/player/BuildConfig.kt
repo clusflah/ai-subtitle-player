@@ -4,6 +4,6 @@ object BuildConfig {
     const val DEBUG: Boolean = false
     const val APPLICATION_ID: String = "com.aisub.player"
     const val BUILD_TYPE: String = "release"
-    const val VERSION_CODE: Int = 220
-    const val VERSION_NAME: String = "2.10.56"
+    const val VERSION_CODE: Int = 221
+    const val VERSION_NAME: String = "2.10.57"
 }
