@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -244,7 +245,8 @@ fun MusicDiscoverTab(
             .fillMaxSize()
             .let { if (embeddedInPlayer) it else it.statusBarsPadding() },
     ) {
-        // 顶栏：嵌入播放器时移除重复的「直连」徽章（已合并至顶栏右侧统一音源微胶囊），保留极轻盈操作条
+        // 顶栏：嵌入播放器时移除与顶栏重复的「直连」徽章与「识曲」胶囊，中间快捷按钮使用 weight(1f) + 横向滚动，确保右侧搜索按钮永不被挤压
+        val darkTheme = isAppDarkTheme()
         Row(
             Modifier
                 .fillMaxWidth()
@@ -258,6 +260,8 @@ fun MusicDiscoverTab(
                     fontSize = 22.sp,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onBackground,
+                    maxLines = 1,
+                    softWrap = false,
                 )
                 if (smartTarget != null) {
                     Row(
@@ -274,6 +278,8 @@ fun MusicDiscoverTab(
                             fontSize = 11.5.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false,
                         )
                     }
                 }
@@ -303,39 +309,63 @@ fun MusicDiscoverTab(
                         fontSize = 12.5.sp,
                         fontWeight = FontWeight.Medium,
                         color = if (homeRefreshing) playerAccent else tokens.inkSecondary,
+                        maxLines = 1,
+                        softWrap = false,
                     )
                 }
             }
-            Spacer(Modifier.weight(1f))
-            if (onOpenSongRecognize != null) {
+            Row(
+                Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+            ) {
+                if (!embeddedInPlayer && onOpenSongRecognize != null) {
+                    DiscoverQuickJumpButton(
+                        icon = AppIcons.GraphicEq,
+                        label = "识曲",
+                        onClick = onOpenSongRecognize,
+                    )
+                }
+                if (onOpenMuseHub != null) {
+                    DiscoverQuickJumpButton(
+                        icon = AppIcons.AccessTime,
+                        label = "Muse",
+                        onClick = onOpenMuseHub,
+                    )
+                }
                 DiscoverQuickJumpButton(
-                    icon = AppIcons.GraphicEq,
-                    label = "识曲",
-                    onClick = onOpenSongRecognize,
+                    icon = AppIcons.AutoAwesome,
+                    label = "AI 荐歌",
+                    accent = true,
+                    onClick = { onOpenAiRecommend("") },
                 )
             }
-            if (onOpenMuseHub != null) {
-                DiscoverQuickJumpButton(
-                    icon = AppIcons.AccessTime,
-                    label = "Muse",
-                    onClick = onOpenMuseHub,
-                )
-            }
-            DiscoverQuickJumpButton(
-                icon = AppIcons.AutoAwesome,
-                label = "AI 荐歌",
-                accent = true,
-                onClick = { onOpenAiRecommend("") },
-            )
-            IconButton(
-                onClick = { searchExpanded = !searchExpanded },
-                modifier = Modifier.size(34.dp),
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .tvFocusRing(CircleShape)
+                    .clip(CircleShape)
+                    .background(
+                        when {
+                            searchExpanded -> playerAccent.copy(alpha = if (darkTheme) 0.22f else 0.14f)
+                            darkTheme -> Color.White.copy(alpha = 0.08f)
+                            else -> MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.85f)
+                        },
+                    )
+                    .clickable { searchExpanded = !searchExpanded },
+                contentAlignment = Alignment.Center,
             ) {
                 Icon(
                     if (searchExpanded) AppIcons.Close else AppIcons.Search,
                     contentDescription = if (searchExpanded) "关闭搜索" else "搜索",
-                    tint = if (embeddedInPlayer) tokens.inkPrimary.copy(alpha = 0.84f) else MaterialTheme.colorScheme.onBackground,
-                    modifier = Modifier.size(20.dp),
+                    tint = when {
+                        searchExpanded -> playerAccent
+                        embeddedInPlayer -> tokens.inkPrimary.copy(alpha = 0.84f)
+                        else -> MaterialTheme.colorScheme.onBackground
+                    },
+                    modifier = Modifier.size(19.dp),
                 )
             }
         }

@@ -199,6 +199,7 @@ fun DiscoverQuickJumpButton(
             fontWeight = FontWeight.Medium,
             color = if (dark) Color.White.copy(alpha = 0.90f) else MaterialTheme.colorScheme.onSurface,
             maxLines = 1,
+            softWrap = false,
         )
     }
 }
